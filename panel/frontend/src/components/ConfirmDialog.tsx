@@ -50,6 +50,7 @@ import { createPortal } from "react-dom";
 export default function ConfirmDialog({
   label,
   confirmLabel = "Confirm",
+  cancelLabel = "Cancel",
   tone = "danger",
   onConfirm,
   onCancel,
@@ -57,6 +58,7 @@ export default function ConfirmDialog({
 }: {
   label: string;
   confirmLabel?: string;
+  cancelLabel?: string;
   tone?: "danger" | "warn";
   onConfirm: () => void;
   onCancel: () => void;
@@ -97,7 +99,7 @@ export default function ConfirmDialog({
             onClick={onCancel}
             className="px-4 py-2 bg-dark-600 text-dark-200 text-xs font-bold uppercase tracking-wider rounded hover:bg-dark-500 transition-colors"
           >
-            Cancel
+            {cancelLabel}
           </button>
           <button
             onClick={onConfirm}

@@ -5,6 +5,7 @@ import { api } from "../api";
 import { formatSize, formatDate, timeAgo } from "../utils/format";
 import { PrereqList, type PrereqResult } from "../components/Prerequisite";
 import { FieldHelp } from "../components/FieldHelp";
+import RecoveryAccessTab from "../components/RecoveryAccessTab";
 
 interface ServerSla {
   server_id: string | null;
@@ -281,10 +282,10 @@ interface Database {
   engine: string;
 }
 
-type Tab = "overview" | "all" | "policies" | "databases" | "volumes" | "verifications" | "drills" | "destinations";
+type Tab = "overview" | "all" | "policies" | "databases" | "volumes" | "verifications" | "drills" | "destinations" | "recovery";
 
 const TAB_KEYS: Tab[] = [
-  "overview", "all", "policies", "databases", "volumes", "verifications", "drills", "destinations",
+  "overview", "all", "policies", "databases", "volumes", "verifications", "drills", "destinations", "recovery",
 ];
 
 // Which tab `?tab=` asks for, or Overview. Deep-linkable because other pages send
@@ -729,6 +730,7 @@ export default function BackupOrchestrator() {
     { key: "verifications", label: "Verifications" },
     { key: "drills", label: "Drills" },
     { key: "destinations", label: "Destinations" },
+    { key: "recovery", label: "Accès de récupération" },
   ];
 
   if (loading) {
@@ -844,6 +846,7 @@ export default function BackupOrchestrator() {
           onDelete={deleteDest}
         />
       )}
+      {tab === "recovery" && <RecoveryAccessTab />}
     </div>
   );
 }
