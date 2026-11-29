@@ -47,6 +47,7 @@ const SUPPRESSIBLE_ALERT_TYPES: { key: string; label: string }[] = [
   { key: "gpu_vram", label: "GPU VRAM" },
   { key: "backup_failure", label: "Backup" },
   { key: "backup_verification_failed", label: "Backup verification" },
+  { key: "recovery_access_stale", label: "Recovery access" },
   { key: "cron_failure", label: "Cron" },
   { key: "ssl_expiry", label: "SSL expiry" },
   { key: "ssl_renewal_failure", label: "SSL renewal" },

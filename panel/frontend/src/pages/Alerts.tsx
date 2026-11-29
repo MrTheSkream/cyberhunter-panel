@@ -77,6 +77,7 @@ const TYPE_LABELS: Record<string, string> = {
   disk_forecast: "Disk forecast",
   offline: "Offline",
   backup_failure: "Backup",
+  recovery_access_stale: "Recovery access",
   ssl_expiry: "SSL",
   service_down: "Service",
   container_down: "Container down",

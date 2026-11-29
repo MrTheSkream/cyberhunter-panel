@@ -6,6 +6,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Feature: Recovery access — pull account for an external NAS (Backup Manager > Accès de récupération)
+
+An external NAS (e.g. Synology Active Backup for Business) can now pull the server's backups over
+SSH/rsync through an account the panel manages, instead of a hand-built setup.
+
+- **Read-only, jailed:** the forced command only accepts `rsync --server --sender`, rejects
+  delete/remove-source-files/rsync-path/log-file/files-from/temp-dir and shell metacharacters,
+  and runs rsync in bubblewrap with each exposed directory bound read-only at `/<name>`
+  (no network, no other filesystem). The bind list lives in a root-owned config file.
+- **One sshd Match block** (`98-dockpanel-recovery.conf`): optional source-IP restriction
+  (`AllowUsers user@ip|cidr`, plus `from=` on keys), keys in a root-owned `AuthorizedKeysFile`
+  with `restrict`, password auth only while a password is set, no TTY/forwarding/tunnel.
+- **Lockout-safe apply:** staged files are checked with `visudo -cf` and `sshd -t`, the effective
+  ForceCommand is read back with `sshd -T`, and every file is restored on any failure before sshd
+  is reloaded.
+- **Password** set from the UI via `chpasswd -e` (hashed in the agent), never stored or logged.
+- **Adoption** of an existing hand-made `nas-pull` setup: one atomic step replaces its sshd,
+  sudoers and wrapper files, keeps the account, its exposed paths, its journal tag and its
+  password (shadow untouched). Changes are refused (409) until the hand-made setup is adopted.
+- **Monitoring:** last pull and recent events from the journal, and a `recovery_access_stale`
+  warning alert when no pull happened within the configured number of hours (auto-resolved on the
+  next pull).
+- Disabling removes the files and locks the account's password; the Linux account is kept.
+
 ### Fix: the panel's Fail2Ban jails monitored no file on a systemd-default fail2ban
 
 Found on Ubuntu 24.04, whose fail2ban defaults to `backend = systemd`. A jail that inherits
