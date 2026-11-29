@@ -22,6 +22,7 @@ pub mod deploy;
 pub mod diagnostics;
 pub mod docker_apps;
 pub mod encryption;
+pub mod fail2ban_jails;
 pub mod files;
 pub mod firewall;
 pub mod git_build;

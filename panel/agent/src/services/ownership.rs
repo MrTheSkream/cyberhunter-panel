@@ -264,10 +264,18 @@ pub fn systemd_unit(path: &str, domain: &str) -> Owner {
 /// The jail's `logpath` is the one line that says what it is actually
 /// protecting, which is exactly what the colliding `nginx-{mangled}.conf`
 /// filename does not.
+///
+/// ⚠ BOTH logpath forms are markers, and the access-log one may not be dropped:
+/// jails written before the `fail2ban_jails` fix watch `{domain}.access.log`,
+/// and a hand-edited one is never migrated, so it must stay deletable and
+/// renamable by its own site.
 pub fn fail2ban_jail(path: &str, domain: &str) -> Owner {
     owner_by_lines(
         path,
-        &[format!("logpath = /var/log/nginx/{domain}.access.log")],
+        &[
+            format!("logpath = {}", crate::services::fail2ban_jails::site_error_log(domain)),
+            format!("logpath = /var/log/nginx/{domain}.access.log"),
+        ],
     )
 }
 
@@ -561,6 +569,11 @@ mod tests {
         );
         assert_eq!(fail2ban_jail(&p, "a.b.com"), Owner::Ours);
         assert_eq!(fail2ban_jail(&p, "a-b.com"), Owner::Theirs);
+
+        // The current rendering (error log) answers the same way.
+        let (_d2, p2) = tmpfile(&crate::services::fail2ban_jails::render_site_jail("a.b.com"));
+        assert_eq!(fail2ban_jail(&p2, "a.b.com"), Owner::Ours);
+        assert_eq!(fail2ban_jail(&p2, "a-b.com"), Owner::Theirs);
     }
 
     #[test]

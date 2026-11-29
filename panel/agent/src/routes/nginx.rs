@@ -698,25 +698,17 @@ async fn put_site_inner(
                     }),
                 ));
             }
-            // Auto-configure Fail2Ban jail for this site's access log
-            let jail_name = format!("nginx-{}", domain.replace('.', "-"));
-            let jail_config = format!(
-                "[{jail_name}]\n\
-                 enabled = true\n\
-                 port = http,https\n\
-                 filter = nginx-http-auth\n\
-                 logpath = /var/log/nginx/{domain}.access.log\n\
-                 maxretry = 10\n\
-                 findtime = 300\n\
-                 bantime = 3600\n"
-            );
+            // Auto-configure the Fail2Ban jail for this site's password
+            // protection: nginx-http-auth reads the site's ERROR log, with a
+            // file backend (services::fail2ban_jails has the reasons).
+            let jail_config = services::fail2ban_jails::render_site_jail(&domain);
 
             // `jail_name` collapses '.' to '-', which is not injective over the
             // domains `is_valid_domain` accepts, so `a.b.com` and `a-b.com` share
             // one jail file. Writing it unconditionally repointed the existing
             // jail's `logpath` at the other tenant's access log - leaving the
             // first site unprotected while its jail appeared to still exist.
-            let jail_path = format!("/etc/fail2ban/jail.d/{jail_name}.conf");
+            let jail_path = services::fail2ban_jails::site_jail_path(&domain);
             let jail_is_someone_elses = std::path::Path::new(&jail_path).exists()
                 && services::ownership::fail2ban_jail(&jail_path, &domain)
                     == services::ownership::Owner::Theirs;
@@ -726,6 +718,11 @@ async fn put_site_inner(
                      domain's access log. Jail names collapse '.' to '-', so these two \
                      domains share one jail file and only the first keeps protection."
                 );
+            } else if let Err(e) =
+                services::fail2ban_jails::ensure_log_file(&services::fail2ban_jails::site_error_log(&domain))
+            {
+                // A jail whose log is missing stops fail2ban from loading at all.
+                tracing::warn!("Not writing {jail_path} for {domain}: cannot create its error log: {e}");
             } else if let Ok(()) = std::fs::write(&jail_path, &jail_config) {
                 // Reload fail2ban (best-effort)
                 let _ = safe_command_sync("systemctl")

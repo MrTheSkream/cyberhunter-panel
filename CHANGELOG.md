@@ -6,6 +6,40 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fix: the panel's Fail2Ban jails monitored no file on a systemd-default fail2ban
+
+Found on Ubuntu 24.04, whose fail2ban defaults to `backend = systemd`. A jail that inherits
+that backend reads the journal and ignores `logpath`, so `fail2ban-client get <jail> logpath`
+answered "No file is currently monitored" for every jail the panel writes.
+
+- **Panel login jail** (`jail.d/dockpanel.conf`, Security > Panel Protection): now sets
+  `backend = auto` and watches the log the panel vhost actually writes. That vhost has no
+  `access_log` of its own, so `/api/auth/login` is logged to nginx's default access log
+  (`/var/log/nginx/access.log`, read from `nginx.conf` when it names another file). The old
+  `*.access.log` glob never matched it, and it is not kept: it would let a customer app's own
+  401s on `POST /api/auth/login` ban that app's visitors from the whole server. An operator's
+  `dockpanel.local` still applies on top and is never touched.
+- **Per-site jails** (`jail.d/nginx-{domain}.conf`): now set `backend = auto` and read the
+  site's **error** log. Their filter, `nginx-http-auth`, matches nginx error-log lines
+  (`user "x" was not found`, `password mismatch`) and never matched the access log they were
+  pointed at. Checked with `fail2ban-regex` and a real ban in a Debian bookworm container.
+- **Existing servers are fixed at agent start.** The agent rewrites `dockpanel.conf` when it
+  exists and differs, and each site jail that is exactly what the panel used to write (a
+  hand-edited jail is left alone), then reloads fail2ban once. No-op without fail2ban.
+- **The log is created before a jail reading it is written**: a jail whose log is missing
+  makes fail2ban refuse its whole configuration, sshd jail included.
+- **The panel jail's status is real**: "active" now means fail2ban has the jail loaded and
+  reading a file, not just that the file exists.
+
+### Fix: the SMTP test said "not configured" when only the From address was empty
+
+`POST /api/settings/smtp/test` answered "SMTP not configured - save SMTP settings first" when
+host, username and password were saved and only the From address was blank. It now names
+what is missing ("SMTP From Address is empty - set it in Settings > SMTP and save", or the
+list of missing fields among Host, Username, Password and From Address), still with a 400.
+The SMTP form marks those four fields required and refuses to save a half-filled form,
+naming the missing ones; clearing every field still saves.
+
 ### Add: each site's IP in the Sites list
 
 - **An IP column after Domain** on Sites shows the address each site's vhost listens on. A site

@@ -989,31 +989,12 @@ pub async fn get_login_audit() -> Result<Vec<LoginEntry>, String> {
 }
 
 /// Create a Fail2Ban jail for the CyberHunter - Panel panel login endpoint.
-/// Monitors nginx access log for repeated 401 responses to /api/auth/login.
+/// Monitors the nginx access log the panel vhost writes to for repeated 401
+/// responses to /api/auth/login. Rendering, backend and log choice:
+/// `services::fail2ban_jails`.
 pub async fn setup_panel_jail() -> Result<(), String> {
-    // 1. Create filter file
-    let filter = r#"[Definition]
-failregex = ^<HOST> .* "POST /api/auth/login HTTP/.*" 401
-ignoreregex =
-"#;
-    tokio::fs::write("/etc/fail2ban/filter.d/dockpanel.conf", filter).await
-        .map_err(|e| format!("Failed to write filter: {e}"))?;
+    crate::services::fail2ban_jails::write_panel_jail().await?;
 
-    // 2. Create jail config
-    // Find the nginx access log for the panel
-    let jail = r#"[dockpanel]
-enabled = true
-filter = dockpanel
-port = http,https
-logpath = /var/log/nginx/*.access.log
-maxretry = 5
-findtime = 600
-bantime = 3600
-"#;
-    tokio::fs::write("/etc/fail2ban/jail.d/dockpanel.conf", jail).await
-        .map_err(|e| format!("Failed to write jail config: {e}"))?;
-
-    // 3. Restart fail2ban
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(30),
         safe_command("systemctl").args(["restart", "fail2ban"]).output(),
@@ -1030,9 +1011,10 @@ bantime = 3600
     Ok(())
 }
 
-/// Check if the CyberHunter - Panel Fail2Ban jail is configured.
+/// Is the CyberHunter - Panel Fail2Ban jail configured, loaded and reading a
+/// log file? A file on disk alone said "active" while the jail monitored nothing.
 pub async fn panel_jail_status() -> bool {
-    std::path::Path::new("/etc/fail2ban/jail.d/dockpanel.conf").exists()
+    crate::services::fail2ban_jails::panel_jail_active().await
 }
 
 /// Apply a recommended fix for a security finding.

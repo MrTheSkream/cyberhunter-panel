@@ -483,7 +483,26 @@ export default function Settings() {
     }
   };
 
+  // The fields every send needs (msmtp runs with `auth on`). All blank is
+  // allowed - that clears SMTP - but a half-filled form is refused here with
+  // the missing ones named, instead of saving and failing at the test email.
+  const smtpMissing = (): string[] => {
+    const fields: [string, string][] = [
+      ["Host", smtpHost],
+      ["Username", smtpUser],
+      ["Password", smtpPass],
+      ["From Address", smtpFrom],
+    ];
+    if (fields.every(([, v]) => !v.trim())) return [];
+    return fields.filter(([, v]) => !v.trim()).map(([label]) => label);
+  };
+
   const saveSMTP = async () => {
+    const missing = smtpMissing();
+    if (missing.length > 0) {
+      setMessage({ text: `SMTP settings incomplete - missing: ${missing.join(", ")}`, type: "error" });
+      return;
+    }
     setSaving("smtp");
     setMessage({ text: "", type: "" });
     try {
@@ -1278,9 +1297,10 @@ export default function Settings() {
             </div>
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
               <div>
-                <label htmlFor="smtp_host" className="block text-sm font-medium text-dark-100 mb-1">Host</label>
+                <label htmlFor="smtp_host" className="block text-sm font-medium text-dark-100 mb-1">Host <span aria-hidden="true">*</span></label>
                 <input
                   id="smtp_host"
+                  aria-required="true"
                   type="text"
                   value={smtpHost}
                   onChange={(e) => setSmtpHost(e.target.value)}
@@ -1315,9 +1335,10 @@ export default function Settings() {
             </div>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div>
-                <label htmlFor="smtp_user" className="block text-sm font-medium text-dark-100 mb-1">Username</label>
+                <label htmlFor="smtp_user" className="block text-sm font-medium text-dark-100 mb-1">Username <span aria-hidden="true">*</span></label>
                 <input
                   id="smtp_user"
+                  aria-required="true"
                   type="text"
                   value={smtpUser}
                   onChange={(e) => setSmtpUser(e.target.value)}
@@ -1326,9 +1347,10 @@ export default function Settings() {
                 />
               </div>
               <div>
-                <label htmlFor="smtp_pass" className="block text-sm font-medium text-dark-100 mb-1">Password</label>
+                <label htmlFor="smtp_pass" className="block text-sm font-medium text-dark-100 mb-1">Password <span aria-hidden="true">*</span></label>
                 <input
                   id="smtp_pass"
+                  aria-required="true"
                   type="password"
                   value={smtpPass}
                   onChange={(e) => setSmtpPass(e.target.value)}
@@ -1339,9 +1361,10 @@ export default function Settings() {
             </div>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div>
-                <label htmlFor="smtp_from" className="block text-sm font-medium text-dark-100 mb-1">From Address</label>
+                <label htmlFor="smtp_from" className="block text-sm font-medium text-dark-100 mb-1">From Address <span aria-hidden="true">*</span></label>
                 <input
                   id="smtp_from"
+                  aria-required="true"
                   type="text"
                   value={smtpFrom}
                   onChange={(e) => setSmtpFrom(e.target.value)}
