@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { api } from "../api";
 import { useServer } from "../context/ServerContext";
 import ConfirmDialog from "./ConfirmDialog";
@@ -77,22 +77,33 @@ export default function RecoveryAccessTab() {
   const [pw, setPw] = useState("");
   const [pw2, setPw2] = useState("");
 
+  const messageRef = useRef<HTMLDivElement>(null);
+
+  // The form is rebuilt from the server only on first load and after a call
+  // that changes the configuration itself (PUT, adopt, DELETE). A refresh, or
+  // a password change, updates the status but leaves edits in progress alone.
   const apply = useCallback((a: RecoveryAccess) => {
     setData(a);
     setForm(toForm(a));
   }, []);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (resetForm = false) => {
     try {
       const a = await api.get<RecoveryAccess>("/recovery-access");
-      apply(a);
+      if (resetForm) apply(a); else setData(a);
       setLoadError("");
     } catch (e) {
       setLoadError(e instanceof Error ? e.message : "Chargement impossible");
     }
   }, [apply]);
 
-  useEffect(() => { void load(); }, [load]);
+  useEffect(() => { void load(true); }, [load]);
+
+  // The Save button sits at the bottom of a long form while the banner is at
+  // the top: bring the outcome into view instead of leaving it off-screen.
+  useEffect(() => {
+    if (message.text) messageRef.current?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  }, [message]);
 
   const fail = (e: unknown, fallback: string) =>
     setMessage({ text: e instanceof Error ? e.message : fallback, type: "error" });
@@ -109,7 +120,7 @@ export default function RecoveryAccessTab() {
         <div className="px-4 py-3 rounded-lg text-sm border font-mono bg-danger-500/10 text-danger-400 border-danger-500/20" role="alert">
           {loadError}
         </div>
-        <button onClick={() => void load()} className={BTN_SECONDARY}>Réessayer</button>
+        <button onClick={() => void load(true)} className={BTN_SECONDARY}>Réessayer</button>
       </div>
     );
   }
@@ -184,9 +195,13 @@ export default function RecoveryAccessTab() {
       setMessage({ text: pw === "" ? "Saisissez un mot de passe." : "Les deux mots de passe ne correspondent pas.", type: "error" });
       return;
     }
+    // Out of component state before the request even starts.
+    const password = pw;
+    setPw("");
+    setPw2("");
     setBusy(true);
     try {
-      await api.post("/recovery-access/password", { password: pw });
+      await api.post("/recovery-access/password", { password });
       setMessage({ text: "Mot de passe défini.", type: "success" });
       await load();
     } catch (err) {
@@ -194,8 +209,6 @@ export default function RecoveryAccessTab() {
       // included in it, logged, or kept.
       fail(err, "Impossible de définir le mot de passe");
     } finally {
-      setPw("");
-      setPw2("");
       setBusy(false);
     }
   };
@@ -220,7 +233,7 @@ export default function RecoveryAccessTab() {
     try {
       await api.delete("/recovery-access");
       setMessage({ text: "Accès de récupération désactivé.", type: "success" });
-      await load();
+      await load(true);
     } catch (e) {
       fail(e, "Désactivation impossible");
     } finally {
@@ -276,7 +289,7 @@ export default function RecoveryAccessTab() {
       )}
 
       {message.text && (
-        <div className={`px-4 py-3 rounded-lg text-sm border font-mono ${
+        <div ref={messageRef} className={`px-4 py-3 rounded-lg text-sm border font-mono ${
           message.type === "success"
             ? "bg-rust-500/10 text-rust-400 border-rust-500/20"
             : "bg-danger-500/10 text-danger-400 border-danger-500/20"
@@ -322,7 +335,7 @@ export default function RecoveryAccessTab() {
             )}
           </div>
           {(data.enabled || data.managed) && (
-            <button onClick={() => setPending("disable")} disabled={busy} className={`${BTN_DANGER} shrink-0`}>
+            <button onClick={() => setPending("disable")} disabled={busy || legacyPending} className={`${BTN_DANGER} shrink-0`}>
               Désactiver l'accès
             </button>
           )}
