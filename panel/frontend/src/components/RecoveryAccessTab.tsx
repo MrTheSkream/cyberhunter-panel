@@ -485,6 +485,12 @@ export default function RecoveryAccessTab() {
               Active Backup for Business s'authentifie par mot de passe. Il n'est ni stocké ni affiché par
               le panel : il est transmis directement au système.
             </p>
+            {data.allowed_ips.length === 0 && (data.password_status === "set" || pw !== "") && (
+              <p className="text-xs text-warn-400 mb-3" role="status">
+                Aucune adresse IP n'est restreinte : ce mot de passe peut être essayé depuis n'importe quelle
+                adresse. Indiquez l'adresse publique du NAS dans les paramètres.
+              </p>
+            )}
             <form onSubmit={e => void setPassword(e)} className="space-y-2" aria-label="Définir le mot de passe">
               <fieldset disabled={legacyPending || busy} className="space-y-2 disabled:opacity-60">
                 <input type="password" aria-label="Nouveau mot de passe" placeholder="Nouveau mot de passe"

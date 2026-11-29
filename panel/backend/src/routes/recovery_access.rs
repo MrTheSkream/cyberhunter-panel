@@ -47,12 +47,6 @@ const RESERVED_USERNAMES: &[&str] = &[
     "ubuntu", "debian", "operator", "sftp_sites",
 ];
 
-/// Never exposed, nor anything under them, nor any ancestor of them. The agent
-/// repeats this on the RESOLVED path (symlinks followed).
-const FORBIDDEN_ROOTS: &[&str] = &[
-    "/etc", "/root", "/proc", "/sys", "/dev", "/boot", "/run", "/var/run",
-    "/var/lib/dockpanel", "/opt/dockpanel", "/opt/dockpanel-uterm",
-];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PathSpec {
@@ -186,12 +180,42 @@ fn valid_path_name(n: &str) -> bool {
     !n.is_empty() && n.len() <= 32 && n.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'-'))
 }
 
-pub fn host_path_forbidden(p: &str) -> bool {
-    if p == "/" {
+/// Host directories that may never be exposed, nor anything under them, nor
+/// any ancestor of them (binding `/var` would expose `/var/lib/dockpanel`).
+/// Kept identical to the agent's copy (a test below compares them).
+pub const FORBIDDEN_TREES: &[&str] = &[
+    "/etc", "/root", "/proc", "/sys", "/dev", "/boot", "/run", "/var/run",
+    "/var/lib/dockpanel", "/opt/dockpanel", "/opt/dockpanel-uterm",
+    "/var/lib/docker", "/var/lib/containerd", "/var/lib/mysql", "/var/lib/postgresql",
+    "/var/log", "/var/spool", "/var/mail", "/usr", "/bin", "/sbin", "/lib", "/lib32",
+    "/lib64", "/libx32", "/snap", "/lost+found",
+];
+
+/// Directories that may not be exposed THEMSELVES (nor an ancestor), while a
+/// folder under them may: `/var/backups/dockpanel`, `/home/bastien/projects`.
+/// Also refused: a direct child of `/home` (a whole home holds `.ssh`) and any
+/// path through a `.ssh` or `.gnupg` directory.
+pub const FORBIDDEN_EXACT: &[&str] = &["/home", "/var/backups", "/var/lib", "/opt", "/srv", "/mnt", "/media"];
+
+/// `true` when exposing `canonical` would expose a forbidden directory. The agent re-checks the
+/// RESOLVED path (symlinks followed) and the wrapper again at every pull.
+pub fn host_path_forbidden(canonical: &str) -> bool {
+    if canonical == "/" {
         return true;
     }
-    let under = |a: &str, root: &str| a == root || a.starts_with(&format!("{root}/"));
-    FORBIDDEN_ROOTS.iter().any(|root| under(p, root) || under(root, p))
+    let under = |p: &str, root: &str| p == root || p.starts_with(&format!("{root}/"));
+    if FORBIDDEN_TREES.iter().any(|root| under(canonical, root) || under(root, canonical)) {
+        return true;
+    }
+    if FORBIDDEN_EXACT.iter().any(|root| under(root, canonical)) {
+        return true;
+    }
+    if let Some(rest) = canonical.strip_prefix("/home/") {
+        if !rest.contains('/') {
+            return true;
+        }
+    }
+    canonical.split('/').any(|c| c == ".ssh" || c == ".gnupg")
 }
 
 /// Trimmed, de-slashed copies; existence and symlinks are the agent's job.
@@ -495,15 +519,37 @@ pub async fn put(
     let hours = validate_alert_hours(body.alert_after_hours).map_err(bad)?;
 
     let current = load(&state.db).await.map_err(|e| internal_error("recovery access", e))?;
-    if !current.managed {
-        // Saving (or disabling) before adopting would rewrite or delete the
-        // hand-made files the NAS is using right now.
-        let l = live(&state, &current).await?;
-        if l["legacy_detected"].as_bool().unwrap_or(false) && !l["managed"].as_bool().unwrap_or(false) {
+    let renaming = !current.managed || username != current.username;
+    if !current.managed || renaming {
+        let path = format!(
+            "{}{}probe={}",
+            status_path(&current),
+            if current.managed { "&" } else { "?" },
+            urlencoding::encode(&username)
+        );
+        let l = state
+            .agents
+            .local()
+            .get(&path)
+            .await
+            .map_err(|e| agent_error("Recovery access status", e))?;
+        if !current.managed
+            && l["legacy_detected"].as_bool().unwrap_or(false)
+            && !l["managed"].as_bool().unwrap_or(false)
+        {
+            // Saving (or disabling) before adopting would rewrite or delete the
+            // hand-made files the NAS is using right now.
             return Err(err(
                 StatusCode::CONFLICT,
                 "Une configuration manuelle (nas-pull) est présente sur ce serveur : adoptez-la d'abord.",
             ));
+        }
+        // Never point the access at someone's real account, not even while
+        // saving it disabled.
+        if renaming && l["probe_exists"].as_bool().unwrap_or(false) && l["managed_user"].as_str() != Some(username.as_str()) {
+            return Err(bad(format!(
+                "Le compte « {username} » existe déjà sur le serveur et n'est pas géré par le panel."
+            )));
         }
     }
 
@@ -640,18 +686,30 @@ pub async fn adopt(
     if validate_username(&username).is_err() || paths.is_empty() {
         return Err(internal_error("recovery access adopt", "agent answered without account or paths"));
     }
+    // Keys found in the hand-made account's ~/.ssh/authorized_keys (validated by
+    // the agent) join the stored set.
+    let mut key_lines = current.ssh_public_keys.clone();
+    let imported: Vec<String> = l["imported_keys"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    key_lines.extend(imported.iter().cloned());
+    let keys = validate_keys(&key_lines).unwrap_or_else(|_| current.ssh_public_keys.clone());
+    let skipped = l["adopt_notes"].as_array().map(|a| a.len()).unwrap_or(0);
     let next = SettingsRow {
         enabled: true,
         managed: true,
         username: username.clone(),
         paths: serde_json::to_string(&paths).unwrap_or_else(|_| "[]".into()),
+        ssh_public_keys: keys,
         enabled_at: Some(Utc::now()),
         ..current
     };
     save(&state.db, &next).await.map_err(|e| internal_error("recovery access save", e))?;
     let details = format!(
-        "adopted hand-made setup: user={username} paths={}",
-        paths.iter().map(|p| format!("{}={}", p.name, p.host_path)).collect::<Vec<_>>().join(",")
+        "adopted hand-made setup: user={username} paths={} keys_imported={} keys_skipped={skipped}",
+        paths.iter().map(|p| format!("{}={}", p.name, p.host_path)).collect::<Vec<_>>().join(","),
+        imported.len()
     );
     audit(&state, &claims, &headers, "recovery_access.adopt", &username, &details).await;
     Ok(Json(view(&next, &l)))
@@ -781,6 +839,34 @@ mod tests {
         assert!(parse_public_key("ssh-dss AAAA").is_err());
         assert!(parse_public_key(&ED.replacen("ssh-ed25519", "ssh-rsa", 1)).is_err());
         assert!(validate_keys(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn forbidden_rules() {
+        for p in ["/", "/etc", "/var", "/var/lib", "/var/backups", "/var/lib/docker/x", "/var/lib/mysql", "/var/log",
+                  "/var/spool", "/usr", "/usr/local", "/home", "/home/bastien", "/home/b/.ssh", "/bin", "/lib64", "/snap", "/srv", "/opt"] {
+            assert!(host_path_forbidden(p), "{p} allowed");
+        }
+        for p in ["/var/backups/dockpanel", "/home/bastien/projects", "/home/bastien/apps", "/srv/backups", "/opt/data"] {
+            assert!(!host_path_forbidden(p), "{p} refused");
+        }
+    }
+
+    /// The agent enforces the same lists on the resolved path and at every
+    /// pull; the two crates cannot share a constant, so compare the sources.
+    #[test]
+    fn forbidden_lists_match_the_agent() {
+        fn list(src: &str, name: &str) -> String {
+            let start = src.find(&format!("pub const {name}: &[&str] = &[")).unwrap_or_else(|| panic!("{name} missing"));
+            let rest = &src[start..];
+            let end = rest.find("];").unwrap();
+            rest[..end].split_whitespace().collect::<Vec<_>>().join(" ")
+        }
+        let agent = include_str!("../../../agent/src/services/recovery_access.rs");
+        let backend = include_str!("recovery_access.rs");
+        for name in ["FORBIDDEN_TREES", "FORBIDDEN_EXACT"] {
+            assert_eq!(list(agent, name), list(backend, name), "{name} differs between agent and backend");
+        }
     }
 
     #[test]

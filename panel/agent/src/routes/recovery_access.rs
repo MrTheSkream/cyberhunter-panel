@@ -44,11 +44,17 @@ where
 #[derive(Deserialize)]
 struct StatusQuery {
     username: Option<String>,
+    /// Also answer `probe_exists`: does an account of that name exist?
+    probe: Option<String>,
 }
 
 /// GET /recovery-access/status[?username=]
 async fn status(Query(q): Query<StatusQuery>) -> Json<serde_json::Value> {
-    Json(ra::status(q.username.as_deref()).await)
+    let mut v = ra::status(q.username.as_deref()).await;
+    if let Some(p) = q.probe.as_deref() {
+        v["probe_exists"] = serde_json::json!(ra::account_exists(p).await);
+    }
+    Json(v)
 }
 
 /// POST /recovery-access/apply

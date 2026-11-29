@@ -75,12 +75,6 @@ const RESERVED_USERNAMES: &[&str] = &[
     "ubuntu", "debian", "operator", "sftp_sites",
 ];
 
-/// Host directories that may never be exposed, nor anything under them, nor
-/// any ancestor of them (binding `/var` would expose `/var/lib/dockpanel`).
-const FORBIDDEN_ROOTS: &[&str] = &[
-    "/etc", "/root", "/proc", "/sys", "/dev", "/boot", "/run", "/var/run",
-    "/var/lib/dockpanel", "/opt/dockpanel", "/opt/dockpanel-uterm",
-];
 
 pub const MAX_PATHS: usize = 16;
 pub const MAX_IPS: usize = 64;
@@ -222,13 +216,42 @@ fn valid_path_chars(p: &str) -> bool {
     p.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'/' | b'@' | b'+' | b'-'))
 }
 
-/// `true` when exposing `canonical` would expose a forbidden directory.
+/// Host directories that may never be exposed, nor anything under them, nor
+/// any ancestor of them (binding `/var` would expose `/var/lib/dockpanel`).
+/// Kept identical to the backend's copy (a backend test compares them).
+pub const FORBIDDEN_TREES: &[&str] = &[
+    "/etc", "/root", "/proc", "/sys", "/dev", "/boot", "/run", "/var/run",
+    "/var/lib/dockpanel", "/opt/dockpanel", "/opt/dockpanel-uterm",
+    "/var/lib/docker", "/var/lib/containerd", "/var/lib/mysql", "/var/lib/postgresql",
+    "/var/log", "/var/spool", "/var/mail", "/usr", "/bin", "/sbin", "/lib", "/lib32",
+    "/lib64", "/libx32", "/snap", "/lost+found",
+];
+
+/// Directories that may not be exposed THEMSELVES (nor an ancestor), while a
+/// folder under them may: `/var/backups/dockpanel`, `/home/bastien/projects`.
+/// Also refused: a direct child of `/home` (a whole home holds `.ssh`) and any
+/// path through a `.ssh` or `.gnupg` directory.
+pub const FORBIDDEN_EXACT: &[&str] = &["/home", "/var/backups", "/var/lib", "/opt", "/srv", "/mnt", "/media"];
+
+/// `true` when exposing `canonical` would expose a forbidden directory. The
+/// wrapper's `forbidden()` shell function applies the same rules at pull time.
 pub fn host_path_forbidden(canonical: &str) -> bool {
     if canonical == "/" {
         return true;
     }
     let under = |p: &str, root: &str| p == root || p.starts_with(&format!("{root}/"));
-    FORBIDDEN_ROOTS.iter().any(|root| under(canonical, root) || under(root, canonical))
+    if FORBIDDEN_TREES.iter().any(|root| under(canonical, root) || under(root, canonical)) {
+        return true;
+    }
+    if FORBIDDEN_EXACT.iter().any(|root| under(root, canonical)) {
+        return true;
+    }
+    if let Some(rest) = canonical.strip_prefix("/home/") {
+        if !rest.contains('/') {
+            return true;
+        }
+    }
+    canonical.split('/').any(|c| c == ".ssh" || c == ".gnupg")
 }
 
 /// Shape checks that need no filesystem (the agent then resolves each path).
@@ -436,6 +459,8 @@ pub fn render_wrapper_with(conf: &str, bwrap: &str, owner_uid: u32) -> String {
         .replace("@CONF@", conf)
         .replace("@BWRAP@", bwrap)
         .replace("@OWNER@", &owner_uid.to_string())
+        .replace("@FORBIDDEN_TREES@", &FORBIDDEN_TREES.join(" "))
+        .replace("@FORBIDDEN_EXACT@", &FORBIDDEN_EXACT.join(" "))
 }
 
 pub fn render_wrapper() -> String {
@@ -476,12 +501,40 @@ const WRAPPER_TEMPLATE: &str = r#"#!/bin/sh
 # Root wrapper for the recovery account (run through sudo by the forced-command
 # shell). The bind list and the journal tag are read from @CONF@
 # (root-owned); nothing in this script comes from a request.
+#
+# SECURITY BOUNDARY. Active Backup for Business always sends `-s`
+# (--protect-args): the real file list and most options travel INSIDE the rsync
+# protocol, not in SSH_ORIGINAL_COMMAND, so the command filter below only sees
+# the outer shape and is best effort (it is also why rrsync refuses ABB). What
+# actually contains a session is the bwrap sandbox: the exposed folders bound
+# read-only, no network, separate pid/ipc/uts/cgroup namespaces, and every
+# capability dropped except CAP_DAC_READ_SEARCH (read-only access to files of
+# other owners inside the exposed folders - what a backup needs); bwrap also
+# sets no_new_privs, so no exec inside can regain one. No user
+# namespace on purpose: in one, that capability would not apply to files owned
+# by uids outside the mapping.
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 CMD="${1:-}"
 CONF=@CONF@
 TAG=dockpanel-recovery
+log() { logger -t "$TAG" --id=$$ -- "$1"; }
 fail() { echo "accès de récupération : $1" >&2; exit 1; }
+refuse() { log "refusée ($1)"; fail "$2"; }
+forbidden() {
+  [ "$1" = / ] && return 0
+  for f in @FORBIDDEN_TREES@; do
+    case "$1" in "$f"|"$f"/*) return 0 ;; esac
+    case "$f" in "$1"/*) return 0 ;; esac
+  done
+  for f in @FORBIDDEN_EXACT@; do
+    [ "$1" = "$f" ] && return 0
+    case "$f" in "$1"/*) return 0 ;; esac
+  done
+  case "$1" in /home/*/*) ;; /home/*) return 0 ;; esac
+  case "/$1/" in */.ssh/*|*/.gnupg/*) return 0 ;; esac
+  return 1
+}
 if [ ! -f "$CONF" ] || [ -L "$CONF" ]; then fail "configuration absente"; fi
 if [ "$(stat -c %u "$CONF")" != "@OWNER@" ] || [ -n "$(find "$CONF" -perm /022)" ]; then
   fail "configuration non sûre"
@@ -493,7 +546,7 @@ while IFS= read -r line || [ -n "$line" ]; do
     ''|'#'*) ;;
     tag=*)
       TAG=${line#tag=}
-      case "$TAG" in ''|*[!a-z0-9_-]*) fail "configuration invalide" ;; esac ;;
+      case "$TAG" in ''|*[!a-z0-9_-]*) TAG=dockpanel-recovery; fail "configuration invalide" ;; esac ;;
     user=*) ;;
     bind=*)
       v=${line#bind=}
@@ -502,13 +555,18 @@ while IFS= read -r line || [ -n "$line" ]; do
       case "$name" in ''|*[!a-z0-9_-]*) fail "configuration invalide" ;; esac
       case "$src" in /*) ;; *) fail "configuration invalide" ;; esac
       case "$src" in *[!A-Za-z0-9._/@+-]*) fail "configuration invalide" ;; esac
+      # Re-checked at every pull: a folder swapped for a symlink since the
+      # panel validated it must not expose something else.
+      real=$(realpath -e -- "$src" 2>/dev/null) || refuse "dossier absent : $src" "dossier exposé indisponible"
+      [ "$real" = "$src" ] || refuse "dossier modifié : $src -> $real" "dossier exposé modifié"
+      [ -d "$real" ] || refuse "pas un dossier : $src" "dossier exposé indisponible"
+      if forbidden "$real"; then refuse "dossier interdit : $src" "dossier exposé interdit"; fi
       [ -n "$CHDIR" ] || CHDIR="/$name"
       set -- "$@" --ro-bind "$src" "/$name" ;;
     *) fail "configuration invalide" ;;
   esac
 done < "$CONF"
 [ -n "$CHDIR" ] || fail "aucun dossier exposé"
-log() { logger -t "$TAG" --id=$$ -- "$1"; }
 log "commande: $CMD"
 case "$CMD" in
   "rsync --server --sender "*) ;;
@@ -518,18 +576,31 @@ case "$CMD" in
   *[\;\|\&\`\$\<\>\(\)\\\"\']*) log "refusée (caractères)"; echo "accès de récupération : commande refusée" >&2; exit 1 ;;
 esac
 set -f
+# Allowlist of the visible shape: rsync --server --sender, ONE short-flag word,
+# then only "." and absolute paths.
+i=0
 for w in $CMD; do
+  i=$((i+1))
+  case $i in
+    1|2|3) ;;
+    4) case "$w" in -*) ;; *) refuse "option $w" "option refusée" ;; esac
+       case "${w#-}" in ''|*[!A-Za-z.]*) refuse "option $w" "option refusée" ;; esac ;;
+    *) case "$w" in .|/*) ;; *) refuse "argument $w" "argument refusé" ;; esac ;;
+  esac
   case "$w" in
     --remove-source-files*|--delete*|--log-file*|--write-batch*|--only-write-batch*|--rsync-path*|--files-from*|--temp-dir*|-T)
-      log "refusée (option $w)"; echo "accès de récupération : option refusée" >&2; exit 1 ;;
+      refuse "option $w" "option refusée" ;;
   esac
 done
+[ "$i" -ge 4 ] || refuse "options manquantes" "commande refusée"
+log "lecture autorisée: $CMD"
 exec @BWRAP@ \
   --ro-bind /usr /usr \
   --symlink usr/bin /bin --symlink usr/sbin /sbin --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
   "$@" \
   --proc /proc --dev /dev --tmpfs /tmp \
   --unshare-pid --unshare-ipc --unshare-uts --unshare-net --unshare-cgroup \
+  --cap-drop ALL --cap-add CAP_DAC_READ_SEARCH \
   --die-with-parent --new-session --clearenv --setenv PATH /usr/bin --chdir "$CHDIR" \
   -- $CMD
 "#;
@@ -558,28 +629,47 @@ pub fn parse_legacy_wrapper(text: &str) -> Result<Vec<PathSpec>, String> {
         .flat_map(|l| l.split_whitespace())
         .filter(|w| *w != "\\")
         .collect();
+    // Only the bwrap invocation is read, and every flag in it must be one the
+    // hand-made wrapper is known to use: anything else (a read-write --bind,
+    // --dev-bind, --cap-add, …) means the setup is not what we would adopt.
+    let Some(start) = words.iter().position(|w| *w == "/usr/bin/bwrap" || *w == "bwrap") else {
+        return Err("Aucun appel à bwrap trouvé dans le script manuel.".into());
+    };
     let mut binds: Vec<PathSpec> = Vec::new();
     let mut chdir: Option<String> = None;
-    let mut i = 0;
+    let mut i = start + 1;
     while i < words.len() {
-        match words[i] {
-            "--ro-bind" | "--bind" if i + 2 < words.len() => {
-                let (src, dst) = (words[i + 1], words[i + 2]);
-                if dst != "/usr" {
-                    let name = dst.strip_prefix('/').unwrap_or("");
-                    if !valid_path_name(name) {
-                        return Err(format!("Montage inattendu dans le script manuel : {} -> {}", printable(src), printable(dst)));
-                    }
-                    binds.push(PathSpec { name: name.to_string(), host_path: src.to_string() });
-                }
-                i += 3;
+        let w = words[i];
+        let arity = match w {
+            "--" => break,
+            "--ro-bind" | "--symlink" | "--setenv" => 2,
+            "--proc" | "--dev" | "--tmpfs" | "--chdir" => 1,
+            "--unshare-pid" | "--unshare-ipc" | "--unshare-uts" | "--unshare-net" | "--unshare-cgroup"
+            | "--unshare-all" | "--die-with-parent" | "--new-session" | "--clearenv" => 0,
+            other => {
+                return Err(format!(
+                    "Option bwrap inattendue dans le script manuel : « {} » (seuls des montages en lecture seule sont adoptés).",
+                    printable(other)
+                ));
             }
-            "--chdir" if i + 1 < words.len() => {
-                chdir = Some(words[i + 1].trim_start_matches('/').to_string());
-                i += 2;
-            }
-            _ => i += 1,
+        };
+        if i + arity >= words.len() {
+            return Err("Appel à bwrap incomplet dans le script manuel.".into());
         }
+        if w == "--ro-bind" {
+            let (src, dst) = (words[i + 1], words[i + 2]);
+            if dst != "/usr" {
+                let name = dst.strip_prefix('/').unwrap_or("");
+                if !valid_path_name(name) {
+                    return Err(format!("Montage inattendu dans le script manuel : {} -> {}", printable(src), printable(dst)));
+                }
+                binds.push(PathSpec { name: name.to_string(), host_path: src.to_string() });
+            }
+        }
+        if w == "--chdir" {
+            chdir = Some(words[i + 1].trim_start_matches('/').to_string());
+        }
+        i += 1 + arity;
     }
     if binds.is_empty() {
         return Err("Aucun dossier exposé trouvé dans le script manuel.".into());
@@ -689,24 +779,29 @@ pub fn parse_journal(json_lines: &str) -> Vec<JournalEvent> {
     ev
 }
 
-/// The newest ACCEPTED pull: a `commande: rsync --server --sender …` line not
-/// followed by a `refusée…` line of the same invocation (same SYSLOG_PID when
-/// present - the panel's wrapper logs with `--id=$$` - otherwise the next line
-/// within 5 seconds, which is how the legacy wrapper's lines pair up).
+/// Prefix of the line the panel's wrapper logs once a command passed the filter.
+pub const ACCEPTED_PREFIX: &str = "lecture autorisée: ";
+
+/// The newest ACCEPTED pull. The panel's wrapper marks one explicitly
+/// ([`ACCEPTED_PREFIX`]). The hand-made wrapper did not: for its lines, a
+/// `commande: rsync --server --sender …` counts unless the next line within 5
+/// seconds (up to the next `commande:`) is a `refusée…`. A `commande:` line
+/// carrying a SYSLOG_PID comes from the panel's wrapper and is never counted
+/// by itself - only its explicit acceptance line is.
 pub fn last_pull(events_oldest_first: &[JournalEvent]) -> Option<LastPull> {
     let mut found: Option<LastPull> = None;
     for (i, e) in events_oldest_first.iter().enumerate() {
+        if let Some(cmd) = e.message.strip_prefix(ACCEPTED_PREFIX) {
+            found = Some(LastPull { at: e.at.clone(), command: cmd.to_string() });
+            continue;
+        }
         let Some(cmd) = e.message.strip_prefix("commande: ") else { continue };
-        if !cmd.starts_with("rsync --server --sender ") {
+        if e.pid.is_some() || !cmd.starts_with("rsync --server --sender ") {
             continue;
         }
         let refused = events_oldest_first[i + 1..]
             .iter()
             .take_while(|n| n.micros - e.micros <= 5_000_000)
-            .filter(|n| match (&e.pid, &n.pid) {
-                (Some(a), Some(b)) => a == b,
-                _ => true,
-            })
             .take_while(|n| !n.message.starts_with("commande: "))
             .any(|n| n.message.starts_with("refusée"));
         if !refused {
@@ -724,9 +819,9 @@ pub fn last_pull(events_oldest_first: &[JournalEvent]) -> Option<LastPull> {
 ///
 /// `$1` stage dir, `$2` mode (apply | disable | restore), `$3` remove the
 /// legacy files (0 | 1), `$4` account name (checked by the agent) for the
-/// `sshd -T` read-back.
+/// `sshd -T` read-back, `$5` the PasswordAuthentication value written (yes | no).
 pub const APPLY_SCRIPT: &str = r#"set -u
-STAGE=$1; MODE=$2; LEGACY=$3; RUSER=$4
+STAGE=$1; MODE=$2; LEGACY=$3; RUSER=$4; PWAUTH=${5:-no}
 BK="$STAGE/backup"
 targets() {
   echo "dropin @DROPIN@"
@@ -791,19 +886,37 @@ if [ "$MODE" = apply ]; then
   fi
 else
   rm -f @DROPIN@ @SUDOERS@ @SHELL@ @WRAPPER@ @CONF@ @KEYS@ @LDROPIN@ @LSUDOERS@ @LSHELL@ @LWRAPPER@
+  if [ -f "$STAGE/dropin" ]; then
+    put dropin @DROPIN@ 0644 || { restore; echo "installation du bloc de refus impossible" >&2; exit 21; }
+  fi
 fi
 if ! out=$(sshd -t 2>&1); then
   restore
   echo "sshd -t a refusé la configuration : $out" >&2
   exit 11
 fi
+eff=$(sshd -T -C "user=$RUSER,host=localhost,addr=127.0.0.1" 2>/dev/null)
+bad=
+want() {
+  v=$(echo "$eff" | awk -v k="$1" '$1 == k { $1 = ""; sub(/^ /, ""); print; exit }')
+  [ "$v" = "$2" ] && return 0
+  bad="$1 = ${v:-absent}, attendu $2"
+  return 1
+}
 if [ "$MODE" = apply ]; then
-  fc=$(sshd -T -C "user=$RUSER,host=localhost,addr=127.0.0.1" 2>/dev/null | awk '$1 == "forcecommand" { print $2 }')
-  if [ "$fc" != @SHELL@ ]; then
-    restore
-    echo "un autre bloc Match prend le pas sur celui du panel pour $RUSER (ForceCommand effectif : ${fc:-aucun})" >&2
-    exit 12
-  fi
+  want forcecommand @SHELL@ && want authorizedkeysfile @KEYS@ \
+    && want passwordauthentication "$PWAUTH" && want kbdinteractiveauthentication no \
+    && want allowtcpforwarding no && want allowstreamlocalforwarding no \
+    && want allowagentforwarding no && want x11forwarding no \
+    && want permittty no && want permittunnel no
+elif [ -f "$STAGE/dropin" ]; then
+  want denyusers "$RUSER" && want forcecommand /bin/false && want authorizedkeysfile none \
+    && want passwordauthentication no && want pubkeyauthentication no
+fi
+if [ -n "$bad" ]; then
+  restore
+  echo "la configuration effective de sshd pour $RUSER ne correspond pas à celle du panel ($bad) : un autre bloc Match ou réglage prend le pas" >&2
+  exit 12
 fi
 exit 0
 "#;
@@ -832,6 +945,8 @@ static LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> = std::sync::LazyLock::
 #[derive(Debug, Clone)]
 pub struct PasswdEntry {
     pub uid: u32,
+    pub home: String,
+    pub shell: String,
 }
 
 async fn getent_passwd(name: &str) -> Option<PasswdEntry> {
@@ -841,7 +956,21 @@ async fn getent_passwd(name: &str) -> Option<PasswdEntry> {
     }
     let line = String::from_utf8_lossy(&out.stdout);
     let f: Vec<&str> = line.trim().split(':').collect();
-    Some(PasswdEntry { uid: f.get(2)?.parse().ok()? })
+    Some(PasswdEntry { uid: f.get(2)?.parse().ok()?, home: f.get(5)?.to_string(), shell: f.get(6).unwrap_or(&"").to_string() })
+}
+
+/// A caller-supplied account name is only ever used when it is the account
+/// this panel manages or the hand-made one - never to run `passwd -S` or
+/// `usermod -L` on an arbitrary account.
+pub fn trusted_user(hint: Option<&str>, managed: Option<&str>, legacy: Option<&str>) -> Option<String> {
+    let h = hint?;
+    (validate_username(h).is_ok() && (Some(h) == managed || Some(h) == legacy)).then(|| h.to_string())
+}
+
+/// Does an account of that name exist? (Read-only; lets the backend refuse a
+/// rename onto someone's real account before saving anything.)
+pub async fn account_exists(name: &str) -> bool {
+    validate_username(name).is_ok() && getent_passwd(name).await.is_some()
 }
 
 fn read(path: &str) -> Option<String> {
@@ -889,17 +1018,34 @@ pub async fn password_status(user: &str) -> &'static str {
     }
 }
 
-async fn journal(tag: &str) -> Vec<JournalEvent> {
+/// Journal lines of `tag` written by root (`_UID=0`): the wrapper runs as root
+/// through sudo, so a local user's `logger -t <tag>` can neither fake a pull
+/// nor push one out of view.
+async fn journal(tag: &str, extra: &[&str]) -> Vec<JournalEvent> {
     if !valid_path_name(tag) {
         return Vec::new();
     }
     let mut cmd = safe_command("journalctl");
-    cmd.args(["-t", tag, "-o", "json", "--no-pager", "-n", "500", "-q"]).kill_on_drop(true);
+    cmd.args(["-t", tag, "_UID=0", "-o", "json", "--no-pager", "-q"]).args(extra).kill_on_drop(true);
     let out = cmd.output();
-    match tokio::time::timeout(std::time::Duration::from_secs(15), out).await {
+    match tokio::time::timeout(std::time::Duration::from_secs(20), out).await {
         Ok(Ok(o)) => parse_journal(&String::from_utf8_lossy(&o.stdout)),
         _ => Vec::new(),
     }
+}
+
+/// The recent lines plus, searched separately so that any amount of refused
+/// noise cannot hide it, the newest explicit acceptance line.
+async fn journal_events(tag: &str) -> Vec<JournalEvent> {
+    let mut events = journal(tag, &["-n", "2000"]).await;
+    let pattern = format!("^{ACCEPTED_PREFIX}");
+    for e in journal(tag, &["-r", "-n", "1", "-g", &pattern]).await {
+        if !events.iter().any(|x| x.micros == e.micros && x.message == e.message) {
+            events.push(e);
+        }
+    }
+    events.sort_by_key(|e| e.micros);
+    events
 }
 
 /// GET /recovery-access/status
@@ -908,12 +1054,11 @@ pub async fn status(username_hint: Option<&str>) -> serde_json::Value {
     let conf = read(WRAPPER_CONF).map(|t| parse_wrapper_conf(&t));
     let legacy = legacy_state();
     let managed_user = managed_user();
-    let username = username_hint
-        .filter(|u| validate_username(u).is_ok())
-        .map(str::to_string)
-        .or_else(|| conf.as_ref().and_then(|c| c.1.clone()))
+    let legacy_user = legacy.as_ref().and_then(|l| l.username.clone());
+    let username = trusted_user(username_hint, managed_user.as_deref(), legacy_user.as_deref())
+        .or_else(|| conf.as_ref().and_then(|c| c.1.clone()).filter(|u| validate_username(u).is_ok()))
         .or_else(|| managed_user.clone())
-        .or_else(|| legacy.as_ref().and_then(|l| l.username.clone()));
+        .or_else(|| legacy_user.clone());
     let tag = conf
         .as_ref()
         .and_then(|c| c.0.clone())
@@ -938,7 +1083,7 @@ pub async fn status(username_hint: Option<&str>) -> serde_json::Value {
         Vec::new()
     };
     let events = match &tag {
-        Some(t) => journal(t).await,
+        Some(t) => journal_events(t).await,
         None => Vec::new(),
     };
     let last = last_pull(&events);
@@ -1055,14 +1200,14 @@ fn new_stage() -> Result<std::path::PathBuf, RaError> {
 
 /// Run the root script; on success reload sshd, and if THAT fails, restore
 /// the backed-up files and reload again.
-async fn run_transaction(stage: &std::path::Path, mode: &str, legacy: bool, user: &str) -> Result<(), RaError> {
+async fn run_transaction(stage: &std::path::Path, mode: &str, legacy: bool, user: &str, pwauth: &str) -> Result<(), RaError> {
     // Run by path, exactly as the Docker integration test runs it: a
     // multi-line script never travels as a systemd-run argument.
     write_stage(stage, "apply.sh", &render_apply_script())?;
     let stage_s = stage.to_string_lossy().to_string();
     let script = format!("{stage_s}/apply.sh");
     let out = safe_command_unsandboxed("sh", &[])
-        .args([script.as_str(), stage_s.as_str(), mode, if legacy { "1" } else { "0" }, user])
+        .args([script.as_str(), stage_s.as_str(), mode, if legacy { "1" } else { "0" }, user, pwauth])
         .output_with_timeout(std::time::Duration::from_secs(90))
         .await
         .map_err(RaError::Failed)?;
@@ -1108,6 +1253,85 @@ async fn lock_password(user: &str) -> Result<(), String> {
     run_root("verrouillage du mot de passe", "usermod", &["-L", user]).await
 }
 
+/// Shells that refuse every login: the account gets one while disabled.
+const NOLOGIN_SHELLS: &[&str] = &["/usr/sbin/nologin", "/sbin/nologin", "/bin/false", "/usr/bin/false"];
+const NOLOGIN: &str = "/usr/sbin/nologin";
+/// The shell the account had before a disable, restored on the next enable
+/// (sshd runs ForceCommand through the account's shell, so it must be real).
+pub const SAVED_SHELL_FILE: &str = "/etc/dockpanel/recovery-access/shell.saved";
+
+/// The shell to give back on enable: the saved one when it is a real shell,
+/// else /bin/sh.
+pub fn shell_to_restore(saved: Option<&str>) -> &str {
+    match saved.map(str::trim) {
+        Some(s) if s.starts_with('/') && !NOLOGIN_SHELLS.contains(&s) && !s.contains(char::is_whitespace) && !s.is_empty() => s,
+        _ => "/bin/sh",
+    }
+}
+
+/// The deny-only block left in place while the access is disabled: with the
+/// wrapper gone, nothing else stops a key the account may have in
+/// `~/.ssh/authorized_keys` from opening a session or a tunnel.
+pub fn render_disabled_dropin(user: &str) -> String {
+    let mut s = format!("{MARKER}\n# Recovery access DISABLED: this account may not log in at all.\nMatch User {user}\n");
+    for kw in [
+        format!("DenyUsers {user}"),
+        "PasswordAuthentication no".into(),
+        "PubkeyAuthentication no".into(),
+        "KbdInteractiveAuthentication no".into(),
+        "AuthorizedKeysFile none".into(),
+        "ForceCommand /bin/false".into(),
+        "AllowTcpForwarding no".into(),
+        "AllowStreamLocalForwarding no".into(),
+        "AllowAgentForwarding no".into(),
+        "X11Forwarding no".into(),
+        "PermitTTY no".into(),
+        "PermitTunnel no".into(),
+    ] {
+        s.push('\t');
+        s.push_str(&kw);
+        s.push('\n');
+    }
+    s
+}
+
+/// Keys of the hand-made account (`~/.ssh/authorized_keys`, read as root:
+/// /home is hidden from the agent). Valid ones are imported (their options
+/// dropped: the panel sets `restrict`/`from=`), invalid ones skipped with a note.
+pub fn import_legacy_keys(text: &str) -> (Vec<String>, Vec<String>) {
+    let types = ["ssh-ed25519", "ssh-rsa", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521"];
+    let (mut keys, mut notes) = (Vec::new(), Vec::new());
+    for (n, l) in text.lines().enumerate() {
+        let l = l.trim();
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        let words: Vec<&str> = l.split_whitespace().collect();
+        let line = match words.iter().position(|w| types.contains(w)) {
+            Some(i) => words[i..].join(" "),
+            None => l.to_string(),
+        };
+        match parse_public_key(&line) {
+            Ok(k) => keys.push(if k.comment.is_empty() {
+                format!("{} {}", k.kind, k.blob_b64)
+            } else {
+                format!("{} {} {}", k.kind, k.blob_b64, k.comment)
+            }),
+            Err(e) => notes.push(format!("Ligne {} de authorized_keys ignorée : {e}", n + 1)),
+        }
+    }
+    (keys, notes)
+}
+
+async fn read_as_root(path: &str) -> Option<String> {
+    let out = safe_command_unsandboxed("cat", &[])
+        .args(["--", path])
+        .output_with_timeout(std::time::Duration::from_secs(20))
+        .await
+        .ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).to_string())
+}
+
 /// Apply (or adopt, when `adopt` is true) a configuration.
 pub async fn apply(req: ApplyRequest, adopt: bool) -> Result<serde_json::Value, RaError> {
     let _guard = LOCK.lock().await;
@@ -1120,7 +1344,7 @@ pub async fn apply(req: ApplyRequest, adopt: bool) -> Result<serde_json::Value, 
             return Err(RaError::Conflict("Aucune configuration manuelle à adopter sur ce serveur.".into()));
         };
         if let Some(e) = &l.parse_error {
-            return Err(RaError::Conflict(format!("La configuration manuelle n'a pas pu être lue : {e}")));
+            return Err(RaError::Conflict(format!("La configuration manuelle n'est pas adoptable : {e}")));
         }
         let Some(u) = l.username.clone() else {
             return Err(RaError::Conflict(format!("Aucun « Match User » trouvé dans {LEGACY_DROPIN}.")));
@@ -1138,7 +1362,7 @@ pub async fn apply(req: ApplyRequest, adopt: bool) -> Result<serde_json::Value, 
     validate_username(&username).map_err(RaError::Invalid)?;
     validate_paths_lexical(&paths).map_err(RaError::Invalid)?;
     let ips = validate_ips(&req.allowed_ips).map_err(RaError::Invalid)?;
-    let keys = validate_keys(&req.ssh_public_keys).map_err(RaError::Invalid)?;
+    let mut key_lines = req.ssh_public_keys.clone();
 
     // An existing account may only be the one this panel already manages, or
     // the hand-made one being adopted - never someone's real account.
@@ -1156,19 +1380,63 @@ pub async fn apply(req: ApplyRequest, adopt: bool) -> Result<serde_json::Value, 
         }
     }
 
+    // Adoption carries the hand-made account's keys over.
+    let mut notes: Vec<String> = Vec::new();
+    let mut imported: Vec<String> = Vec::new();
+    if adopt {
+        if let Some(e) = &existing {
+            if e.home.starts_with('/') && valid_path_chars(&e.home) {
+                if let Some(text) = read_as_root(&format!("{}/.ssh/authorized_keys", e.home.trim_end_matches('/'))).await {
+                    let (k, n) = import_legacy_keys(&text);
+                    imported = k;
+                    notes = n;
+                }
+            }
+        }
+        key_lines.extend(imported.iter().cloned());
+    }
+    let keys = validate_keys(&key_lines).map_err(RaError::Invalid)?;
+
     let paths = resolve_paths(&paths).await?;
+
+    // Journal tag: the hand-made one on adoption (its history continues), the
+    // installed one on a re-apply of the same account, else the account name.
+    let current_conf = read(WRAPPER_CONF).map(|t| parse_wrapper_conf(&t));
+    let tag = if adopt {
+        legacy.as_ref().and_then(|l| l.tag.clone()).unwrap_or_else(|| username.clone())
+    } else {
+        current_conf
+            .as_ref()
+            .filter(|c| c.1.as_deref() == Some(username.as_str()))
+            .and_then(|c| c.0.clone())
+            .filter(|t| valid_path_name(t))
+            .unwrap_or_else(|| username.clone())
+    };
 
     // Create the account if needed; undone if anything below fails.
     let mut created = false;
-    if existing.is_none() {
-        run_root(
-            "création du compte",
-            "useradd",
-            &["--create-home", "--shell", "/bin/sh", "--user-group", "--comment", "CyberHunter recovery access", &username],
-        )
-        .await
-        .map_err(RaError::Failed)?;
-        created = true;
+    let mut shell_changed_from: Option<String> = None;
+    match &existing {
+        None => {
+            run_root(
+                "création du compte",
+                "useradd",
+                &["--create-home", "--shell", "/bin/sh", "--user-group", "--comment", "CyberHunter recovery access", &username],
+            )
+            .await
+            .map_err(RaError::Failed)?;
+            created = true;
+        }
+        Some(e) if NOLOGIN_SHELLS.contains(&e.shell.as_str()) || e.shell.is_empty() => {
+            // Disabled earlier: give back a real shell, ForceCommand needs one.
+            let saved = read(SAVED_SHELL_FILE);
+            let shell = shell_to_restore(saved.as_deref()).to_string();
+            run_root("rétablissement du shell", "usermod", &["--shell", &shell, &username])
+                .await
+                .map_err(RaError::Failed)?;
+            shell_changed_from = Some(if e.shell.is_empty() { NOLOGIN.to_string() } else { e.shell.clone() });
+        }
+        Some(_) => {}
     }
 
     let result = async {
@@ -1179,11 +1447,11 @@ pub async fn apply(req: ApplyRequest, adopt: bool) -> Result<serde_json::Value, 
             write_stage(&stage, "sudoers", &render_sudoers(&username))?;
             write_stage(&stage, "shell", &render_shell())?;
             write_stage(&stage, "wrapper", &render_wrapper())?;
-            write_stage(&stage, "conf", &render_wrapper_conf(&username, &username, &paths))?;
+            write_stage(&stage, "conf", &render_wrapper_conf(&tag, &username, &paths))?;
             write_stage(&stage, "keys", &render_authorized_keys(&keys, &ips))
         })();
         let done = match staged {
-            Ok(()) => run_transaction(&stage, "apply", adopt, &username).await,
+            Ok(()) => run_transaction(&stage, "apply", adopt, &username, if password_set { "yes" } else { "no" }).await,
             Err(e) => Err(e),
         };
         let _ = std::fs::remove_dir_all(&stage);
@@ -1197,6 +1465,9 @@ pub async fn apply(req: ApplyRequest, adopt: bool) -> Result<serde_json::Value, 
                 tracing::warn!("recovery access: rollback of the new account {username} failed: {u}");
             }
         }
+        if let Some(prev) = shell_changed_from {
+            let _ = run_root("retour du shell", "usermod", &["--shell", &prev, &username]).await;
+        }
         return Err(e);
     }
 
@@ -1205,40 +1476,65 @@ pub async fn apply(req: ApplyRequest, adopt: bool) -> Result<serde_json::Value, 
         if let Err(e) = lock_password(&old).await {
             tracing::warn!("recovery access: could not lock the previous account {old}: {e}");
         }
+        if let Err(e) = run_root("shell de l'ancien compte", "usermod", &["--shell", NOLOGIN, &old]).await {
+            tracing::warn!("recovery access: could not set nologin on the previous account {old}: {e}");
+        }
     }
     record_managed_user(&username);
+    for n in &notes {
+        tracing::warn!("recovery access adoption: {n}");
+    }
     tracing::info!(
-        "recovery access {}: user={username} paths={} ips={} keys={}",
+        "recovery access {}: user={username} tag={tag} paths={} ips={} keys={} (imported {})",
         if adopt { "adopted" } else { "applied" },
         paths.len(),
         ips.len(),
-        keys.len()
+        keys.len(),
+        imported.len()
     );
-    Ok(status(Some(&username)).await)
+    let mut st = status(Some(&username)).await;
+    if adopt {
+        st["imported_keys"] = serde_json::json!(imported);
+        st["adopt_notes"] = serde_json::json!(notes);
+    }
+    Ok(st)
 }
 
-/// Remove every file (managed and legacy), reload sshd, lock the password.
-/// The account and its home stay.
+/// Remove every file (managed and legacy) and leave a deny-only Match block,
+/// reload sshd, lock the password and set a nologin shell (the previous one
+/// is remembered for the next enable). The account and its home stay.
 pub async fn disable(username_hint: Option<&str>) -> Result<serde_json::Value, RaError> {
     let _guard = LOCK.lock().await;
-    let user = username_hint
-        .map(str::to_string)
-        .or_else(managed_user)
-        .or_else(|| legacy_state().and_then(|l| l.username));
-    if let Some(u) = &user {
-        validate_username(u).map_err(RaError::Invalid)?;
-    }
+    let managed = managed_user();
+    let legacy_user = legacy_state().and_then(|l| l.username);
+    let user = trusted_user(username_hint, managed.as_deref(), legacy_user.as_deref())
+        .or(managed)
+        .or(legacy_user);
+    let entry = match &user {
+        Some(u) => getent_passwd(u).await.filter(|e| e.uid >= 1000 && e.uid != 65534),
+        None => None,
+    };
     let anything = exists(DROPIN) || exists(SUDOERS) || exists(WRAPPER) || exists(SHELL) || exists(KEYS_FILE)
         || LEGACY_FILES.iter().any(|p| exists(p));
-    if anything {
+    if anything || entry.is_some() {
         let stage = new_stage()?;
-        let done = run_transaction(&stage, "disable", true, user.as_deref().unwrap_or("nobody")).await;
+        let done = async {
+            if let (Some(u), Some(_)) = (&user, &entry) {
+                write_stage(&stage, "dropin", &render_disabled_dropin(u))?;
+            }
+            run_transaction(&stage, "disable", true, user.as_deref().unwrap_or("nobody"), "no").await
+        }
+        .await;
         let _ = std::fs::remove_dir_all(&stage);
         done?;
     }
-    if let Some(u) = &user {
-        if getent_passwd(u).await.is_some() {
-            lock_password(u).await.map_err(RaError::Failed)?;
+    if let (Some(u), Some(e)) = (&user, &entry) {
+        lock_password(u).await.map_err(RaError::Failed)?;
+        if !NOLOGIN_SHELLS.contains(&e.shell.as_str()) {
+            if std::fs::create_dir_all(CONF_DIR).is_ok() {
+                let _ = std::fs::write(SAVED_SHELL_FILE, format!("{}\n", e.shell));
+            }
+            run_root("shell nologin", "usermod", &["--shell", NOLOGIN, u]).await.map_err(RaError::Failed)?;
         }
     }
     tracing::info!("recovery access disabled (user={})", user.as_deref().unwrap_or("-"));
@@ -1275,13 +1571,18 @@ pub fn validate_password(pw: &str) -> Result<(), String> {
 /// SHA-512-crypt with a 12-byte (16-character) salt: see
 /// `sftp_accounts::set_password` for why the crate default salt length
 /// silently breaks every login.
+/// SHA-512-crypt cost: 100 000 rounds (the crate default is 5 000).
+pub const PASSWORD_ROUNDS: u32 = 100_000;
+
 pub fn hash_password(plaintext: &str) -> Result<String, RaError> {
     use sha_crypt::{PasswordHasher, ShaCrypt};
     let salt: [u8; 12] = {
         use rand::Rng;
         rand::rng().random()
     };
-    ShaCrypt::default()
+    let params = sha_crypt::Params::new(PASSWORD_ROUNDS)
+        .map_err(|_| RaError::Failed("Paramètres de chiffrement invalides.".into()))?;
+    ShaCrypt::new(sha_crypt::Algorithm::Sha512Crypt, params)
         .hash_password_with_salt(plaintext.as_bytes(), &salt)
         .map(|h| h.as_str().to_string())
         .map_err(|_| RaError::Failed("Le mot de passe n'a pas pu être chiffré.".into()))
@@ -1397,6 +1698,12 @@ mod tests {
         assert!(!host_path_forbidden("/var/backups/dockpanel"));
         assert!(!host_path_forbidden("/home/bastien/projects"));
         assert!(!host_path_forbidden("/etcetera"));
+        for p in ["/var/backups", "/var/lib/docker/volumes/x", "/var/lib/mysql", "/var/lib/postgresql/16", "/var/log", "/var/spool/cron", "/usr/local", "/usr", "/home", "/home/bastien", "/home/bastien/.ssh", "/home/b/x/.gnupg/y", "/bin", "/lib64", "/snap/core", "/srv", "/opt"] {
+            assert!(host_path_forbidden(p), "{p} allowed");
+        }
+        for p in ["/var/backups/dockpanel", "/home/bastien/projects", "/home/bastien/apps", "/srv/backups", "/opt/data", "/var/lib/app-data"] {
+            assert!(!host_path_forbidden(p), "{p} refused");
+        }
     }
 
     #[test]
@@ -1529,8 +1836,11 @@ mod tests {
         let lp = last_pull(&ev).unwrap();
         assert_eq!(lp.command, "rsync --server --sender -slWogtpAXre.iLsfxC . /data/");
         assert!(lp.at.ends_with('Z'));
-        // A later accepted pull (new wrapper, with pid) wins.
-        let more = format!("{lines}\n{}", jl(t0 + 30_000_000, "commande: rsync --server --sender -se.LsfxC . /data/", Some("80")));
+        // The panel's wrapper: a `commande:` with a pid counts only through its
+        // explicit acceptance line.
+        let unconfirmed = format!("{lines}\n{}", jl(t0 + 30_000_000, "commande: rsync --server --sender -se.LsfxC . /data/", Some("80")));
+        assert_eq!(last_pull(&parse_journal(&unconfirmed)).unwrap().command, "rsync --server --sender -slWogtpAXre.iLsfxC . /data/");
+        let more = format!("{unconfirmed}\n{}", jl(t0 + 30_000_100, "lecture autorisée: rsync --server --sender -se.LsfxC . /data/", Some("80")));
         assert_eq!(last_pull(&parse_journal(&more)).unwrap().command, "rsync --server --sender -se.LsfxC . /data/");
         assert!(last_pull(&[]).is_none());
     }
@@ -1552,12 +1862,19 @@ mod tests {
         wrapper: std::path::PathBuf,
     }
 
+    /// A temp dir with data/projects/apps folders, a bwrap stub that prints its
+    /// argv, and the production wrapper pointed at both. `conf_body` may use
+    /// `@D@` for the temp dir.
     fn harness(conf_body: &str) -> Harness {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("ra-wrapper-{}", uuid::Uuid::new_v4().simple()));
-        std::fs::create_dir_all(&dir).unwrap();
+        for d in ["data", "projects", "apps"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        // The wrapper compares against realpath, so the temp dir must be canonical.
+        let dir = std::fs::canonicalize(&dir).unwrap();
         let conf = dir.join("wrapper.conf");
-        std::fs::write(&conf, conf_body).unwrap();
+        std::fs::write(&conf, conf_body.replace("@D@", dir.to_str().unwrap())).unwrap();
         std::fs::set_permissions(&conf, std::fs::Permissions::from_mode(0o644)).unwrap();
         let stub = dir.join("bwrap");
         std::fs::write(&stub, "#!/bin/sh\nfor a; do printf '[%s]' \"$a\"; done\necho\n").unwrap();
@@ -1573,6 +1890,9 @@ mod tests {
             let out = std::process::Command::new("/bin/sh").arg(&self.wrapper).arg(cmd).output().unwrap();
             (out.status.success(), String::from_utf8_lossy(&out.stdout).into(), String::from_utf8_lossy(&out.stderr).into())
         }
+        fn d(&self) -> String {
+            self.dir.to_string_lossy().to_string()
+        }
     }
 
     impl Drop for Harness {
@@ -1581,46 +1901,71 @@ mod tests {
         }
     }
 
-    fn std_conf() -> String {
-        render_wrapper_conf(
-            "nas-pull",
-            "nas-pull",
-            &[ps("data", "/var/backups/dockpanel"), ps("projects", "/home/bastien/projects"), ps("apps", "/home/bastien/apps")],
-        )
-    }
+    const STD_CONF: &str = "# conf\ntag=nas-pull\nuser=nas-pull\nbind=data:@D@/data\nbind=projects:@D@/projects\nbind=apps:@D@/apps\n";
+
+    /// Every distinct command seen in 30 days of the production journal that
+    /// was accepted, plus the four first observed.
+    const REAL_ABB: &[&str] = &[
+        "rsync --server --sender -se.LsfxC . /data/",
+        "rsync --server --sender -spAe.LsfxC . /data/",
+        "rsync --server --sender -slWogtpAXre.iLsfxC . /data/",
+        "rsync --server --sender -sXe.LsfxC . /data/",
+        "rsync --server --sender -sde.LsfxCIvu",
+        "rsync --server --sender -slogDtpre.iLsfxCIvu",
+        "rsync --server --sender -s . /",
+        "rsync --server --sender -se.LsfxC",
+        "rsync --server --sender -slWogtpAXre.iLsfxC . /data/ /projects/ /apps/",
+    ];
 
     #[test]
-    fn wrapper_accepts_the_four_real_abb_commands() {
-        let h = harness(&std_conf());
-        for flags in ["-slWogtpAXre.iLsfxC", "-se.LsfxC", "-sXe.LsfxC", "-spAe.LsfxC"] {
-            let cmd = format!("rsync --server --sender {flags} . /data/");
-            let (ok, out, err) = h.run(&cmd);
+    fn wrapper_accepts_the_real_abb_commands() {
+        let h = harness(STD_CONF);
+        let d = h.d();
+        for cmd in REAL_ABB {
+            let (ok, out, err) = h.run(cmd);
             assert!(ok, "{cmd} refused: {err}");
             assert!(out.contains("[--ro-bind][/usr][/usr]"), "{out}");
-            assert!(out.contains("[--ro-bind][/var/backups/dockpanel][/data]"), "{out}");
-            assert!(out.contains("[--ro-bind][/home/bastien/projects][/projects]"), "{out}");
-            assert!(out.contains("[--ro-bind][/home/bastien/apps][/apps]"), "{out}");
+            assert!(out.contains(&format!("[--ro-bind][{d}/data][/data]")), "{out}");
+            assert!(out.contains(&format!("[--ro-bind][{d}/projects][/projects]")), "{out}");
+            assert!(out.contains(&format!("[--ro-bind][{d}/apps][/apps]")), "{out}");
             assert!(out.contains("[--chdir][/data]"), "{out}");
             assert!(out.contains("[--unshare-net]"), "{out}");
-            assert!(out.trim_end().ends_with(&format!("[--][rsync][--server][--sender][{flags}][.][/data/]")), "{out}");
+            assert!(out.contains("[--cap-drop][ALL][--cap-add][CAP_DAC_READ_SEARCH]"), "{out}");
+            assert!(out.contains("[--die-with-parent][--new-session]"), "{out}");
+            let tail: String = cmd.split(' ').map(|w| format!("[{w}]")).collect();
+            assert!(out.trim_end().ends_with(&format!("[--]{tail}")), "{out}");
         }
     }
 
     #[test]
     fn wrapper_rejects_writes_deletes_and_shell_tricks() {
-        let h = harness(&std_conf());
+        let h = harness(STD_CONF);
         let refused = [
             "",
+            "id",
+            "rsync --server -slogDtpre.iLsfxCIvu . /data/",
             "rsync --server -logDtpre.iLsfxC . /data/",
             "sh -c id",
+            "rsync --server --sender",
             "rsync --server --sender --delete . /data/",
+            "rsync --server --sender --del . /data/",
             "rsync --server --sender --delete-after . /data/",
             "rsync --server --sender --remove-source-files . /data/",
+            "rsync --server --sender --remove-sent-files . /data/",
             "rsync --server --sender --rsync-path=/bin/sh . /data/",
             "rsync --server --sender --log-file=/tmp/x . /data/",
             "rsync --server --sender --write-batch=x . /data/",
             "rsync --server --sender --files-from=/etc/shadow . /data/",
             "rsync --server --sender --temp-dir=/tmp . /data/",
+            "rsync --server --sender --daemon . /data/",
+            "rsync --server --sender --config=/tmp/x . /data/",
+            "rsync --server --sender -se.LsfxC --daemon . /data/",
+            "rsync --server --sender -se.LsfxC --numeric-ids . /data/",
+            "rsync --server --sender -se.LsfxC -e ssh . /data/",
+            "rsync --server --sender -e ssh . /data/",
+            "rsync --server --sender -se.LsfxC . relative/",
+            "rsync --server --sender -s-e . /data/",
+            "rsync --server --sender -s1 . /data/",
             "rsync --server --sender -T /tmp . /data/",
             "rsync --server --sender -se.LsfxC . /data/; id",
             "rsync --server --sender -se.LsfxC . /data/ | id",
@@ -1648,18 +1993,98 @@ mod tests {
         for bad in [
             "tag=nas-pull\nbind=data:/srv/a b\n",
             "tag=nas-pull\nbind=data:relative\n",
-            "tag=nas;pull\nbind=data:/srv\n",
-            "tag=nas-pull\nbind=Da ta:/srv\n",
+            "tag=nas;pull\nbind=data:@D@/data\n",
+            "tag=nas-pull\nbind=Da ta:@D@/data\n",
             "tag=nas-pull\nrm -rf /\n",
             "tag=nas-pull\n",
+            // Re-checked at pull time: missing folder, symlinked folder, forbidden folder.
+            "tag=nas-pull\nbind=data:@D@/missing\n",
+            "tag=nas-pull\nbind=data:@D@/link\n",
+            "tag=nas-pull\nbind=data:/etc\n",
+            "tag=nas-pull\nbind=data:/usr/local\n",
         ] {
             let h = harness(bad);
+            std::os::unix::fs::symlink("/etc", h.dir.join("link")).unwrap();
             let (ok, out, _) = h.run(ok_cmd);
             assert!(!ok, "{bad:?} accepted: {out}");
+            assert!(!out.contains("[--ro-bind]"), "{bad:?} reached bwrap");
         }
-        let h = harness(&std_conf());
+        let h = harness(STD_CONF);
         std::fs::set_permissions(h.dir.join("wrapper.conf"), std::fs::Permissions::from_mode(0o666)).unwrap();
         assert!(!h.run(ok_cmd).0, "world-writable config accepted");
+    }
+
+    #[test]
+    fn wrapper_forbidden_rules_match_the_rust_ones() {
+        // The shell `forbidden()` and `host_path_forbidden` must agree.
+        let probes = [
+            "/", "/etc", "/etc/x", "/var", "/var/lib", "/var/lib/docker", "/var/backups", "/var/backups/dockpanel",
+            "/home", "/home/bastien", "/home/bastien/projects", "/home/b/.ssh/k", "/usr", "/usr/local/x", "/srv",
+            "/srv/x", "/opt", "/opt/x", "/opt/dockpanel/y", "/snap", "/lib64", "/var/log/x", "/data/backups",
+        ];
+        let script = format!(
+            "{}\nfor p; do if forbidden \"$p\"; then echo F; else echo A; fi; done\n",
+            render_wrapper()
+                .split("\nif [ ! -f \"$CONF\" ]")
+                .next()
+                .unwrap()
+        );
+        let out = std::process::Command::new("/bin/sh").arg("-c").arg(&script).arg("sh").args(probes).output().unwrap();
+        let got: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().map(String::from).collect();
+        let want: Vec<String> = probes.iter().map(|p| if host_path_forbidden(p) { "F".into() } else { "A".into() }).collect();
+        assert_eq!(got, want, "{probes:?}");
+    }
+
+    #[test]
+    fn wrapper_marks_accepted_pulls_with_the_parsed_prefix() {
+        assert!(render_wrapper().contains(&format!("log \"{ACCEPTED_PREFIX}$CMD\"")));
+    }
+
+    #[test]
+    fn hand_made_wrapper_with_unknown_flags_is_not_adopted() {
+        let rw = LEGACY_WRAPPER_TEXT.replace("--ro-bind /home/bastien/apps /apps", "--bind /home/bastien/apps /apps");
+        assert!(parse_legacy_wrapper(&rw).unwrap_err().contains("--bind"));
+        let cap = LEGACY_WRAPPER_TEXT.replace("--new-session", "--new-session --cap-add ALL");
+        assert!(parse_legacy_wrapper(&cap).is_err());
+        let dev = LEGACY_WRAPPER_TEXT.replace("--dev /dev", "--dev-bind /dev /dev");
+        assert!(parse_legacy_wrapper(&dev).is_err());
+    }
+
+    #[test]
+    fn legacy_keys_are_imported_and_bad_lines_noted() {
+        let text = format!("# comment\n{ED}\ncommand=\"x\",no-pty {ED}\nssh-dss AAAA bad\n\nnot a key\n");
+        let (keys, notes) = import_legacy_keys(&text);
+        assert_eq!(keys, vec![ED.to_string(), ED.to_string()]);
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert_eq!(validate_keys(&keys).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn hint_is_only_trusted_for_our_accounts() {
+        assert_eq!(trusted_user(Some("nas-pull"), Some("nas-pull"), None).as_deref(), Some("nas-pull"));
+        assert_eq!(trusted_user(Some("nas-pull"), None, Some("nas-pull")).as_deref(), Some("nas-pull"));
+        assert_eq!(trusted_user(Some("bastien"), Some("nas-pull"), Some("nas-pull")), None);
+        assert_eq!(trusted_user(Some("root"), Some("root"), None), None);
+        assert_eq!(trusted_user(None, Some("nas-pull"), None), None);
+    }
+
+    #[test]
+    fn disabled_block_and_shell_restore() {
+        let d = render_disabled_dropin("nas-pull");
+        assert_eq!(d.lines().filter(|l| l.starts_with("Match ")).count(), 1);
+        for kw in ["DenyUsers nas-pull", "AuthorizedKeysFile none", "ForceCommand /bin/false", "PubkeyAuthentication no", "PasswordAuthentication no", "AllowTcpForwarding no"] {
+            assert!(d.contains(&format!("\t{kw}\n")), "{kw}");
+        }
+        assert_eq!(shell_to_restore(Some("/bin/bash\n")), "/bin/bash");
+        assert_eq!(shell_to_restore(Some("/usr/sbin/nologin")), "/bin/sh");
+        assert_eq!(shell_to_restore(Some("bash")), "/bin/sh");
+        assert_eq!(shell_to_restore(None), "/bin/sh");
+    }
+
+    #[test]
+    fn password_hash_uses_100k_rounds() {
+        let h = hash_password("a-long-enough-password").unwrap();
+        assert!(h.starts_with("$6$rounds=100000$"), "{h}");
     }
 
     /// Not a unit test: writes the production artifacts (same renderers, same
@@ -1684,6 +2109,7 @@ mod tests {
         std::fs::create_dir_all(d).unwrap();
         let w = |n: &str, c: String| std::fs::write(d.join(n), c).unwrap();
         w("dropin", render_dropin(&user, &ips, env("RA_PW_AUTH") == "1"));
+        w("dropin-disabled", render_disabled_dropin(&user));
         w("sudoers", render_sudoers(&user));
         w("shell", render_shell());
         w("wrapper", render_wrapper());
