@@ -146,6 +146,12 @@ async fn main() {
     // `access_log off;` get static files logged too. Idempotent, one reload.
     services::nginx::reconcile_static_access_logs().await;
 
+    // Fail2Ban jails written before they carried `backend = auto` and the right
+    // log monitored nothing on a systemd-default fail2ban (Ubuntu 24.04).
+    // Nothing re-renders them, so an update fixes them here. Idempotent, one
+    // reload only when a file changed, no-op without fail2ban.
+    services::fail2ban_jails::reconcile().await;
+
     // An unknown host name must not receive the first site's certificate or
     // content. Run at every start, which is how setup.sh and update.sh deliver it.
     services::default_vhost::reconcile().await;

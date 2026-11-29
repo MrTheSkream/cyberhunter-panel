@@ -8,6 +8,41 @@ use lettre::{
 };
 use sqlx::PgPool;
 
+/// The SMTP settings every send needs, with the name the Settings form shows.
+/// msmtp is written with `auth on`, so username and password are required too.
+pub const SMTP_REQUIRED: &[(&str, &str)] = &[
+    ("smtp_host", "Host"),
+    ("smtp_username", "Username"),
+    ("smtp_password", "Password"),
+    ("smtp_from", "From Address"),
+];
+
+/// Labels of the required SMTP settings that are absent or blank in `settings`.
+/// Blank counts as missing, as in [`send_email`]. Values are never read beyond
+/// "empty or not", so nothing secret reaches the message.
+pub fn smtp_missing_fields<'a>(
+    settings: &std::collections::HashMap<String, String>,
+) -> Vec<&'a str> {
+    SMTP_REQUIRED
+        .iter()
+        .filter(|(key, _)| settings.get(*key).is_none_or(|v| v.trim().is_empty()))
+        .map(|(_, label)| *label)
+        .collect()
+}
+
+/// The sentence for an SMTP test refused because settings are missing, naming
+/// each one. `None` when nothing is missing.
+pub fn smtp_missing_message(missing: &[&str]) -> Option<String> {
+    match missing {
+        [] => None,
+        [one] => Some(format!("SMTP {one} is empty - set it in Settings > SMTP and save")),
+        many => Some(format!(
+            "SMTP settings incomplete - missing: {}. Set them in Settings > SMTP and save",
+            many.join(", ")
+        )),
+    }
+}
+
 /// Read SMTP settings from DB and send an email.
 /// Returns Ok(()) if sent, Err(message) if SMTP not configured or send failed.
 pub async fn send_email(
@@ -138,4 +173,54 @@ pub async fn send_reset_email(
     );
 
     send_email(pool, to, "Reset your CyberHunter - Panel password", &body).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn settings(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn an_empty_from_address_is_named_alone() {
+        let s = settings(&[
+            ("smtp_host", "smtp.example.com"),
+            ("smtp_username", "user"),
+            ("smtp_password", "enc:xyz"),
+            ("smtp_from", ""),
+        ]);
+        let missing = smtp_missing_fields(&s);
+        assert_eq!(missing, vec!["From Address"]);
+        assert_eq!(
+            smtp_missing_message(&missing).unwrap(),
+            "SMTP From Address is empty - set it in Settings > SMTP and save"
+        );
+    }
+
+    #[test]
+    fn every_missing_field_is_listed_and_blank_counts_as_missing() {
+        let s = settings(&[("smtp_host", "smtp.example.com"), ("smtp_username", "  ")]);
+        let missing = smtp_missing_fields(&s);
+        assert_eq!(missing, vec!["Username", "Password", "From Address"]);
+        assert_eq!(
+            smtp_missing_message(&missing).unwrap(),
+            "SMTP settings incomplete - missing: Username, Password, From Address. Set them in Settings > SMTP and save"
+        );
+        assert_eq!(smtp_missing_fields(&HashMap::new()).len(), 4);
+    }
+
+    #[test]
+    fn a_complete_configuration_has_nothing_missing() {
+        let s = settings(&[
+            ("smtp_host", "h"),
+            ("smtp_username", "u"),
+            ("smtp_password", "p"),
+            ("smtp_from", "noreply@example.com"),
+        ]);
+        assert!(smtp_missing_fields(&s).is_empty());
+        assert_eq!(smtp_missing_message(&[]), None);
+    }
 }

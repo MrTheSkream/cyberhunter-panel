@@ -484,8 +484,13 @@ pub async fn test_email(
     let from = map.get("smtp_from").cloned().unwrap_or_default();
     let from_name = map.get("smtp_from_name").cloned().unwrap_or_else(|| "CyberHunter - Panel".to_string());
 
-    if from.is_empty() {
-        return Err(err(StatusCode::BAD_REQUEST, "SMTP not configured - save SMTP settings first"));
+    // Name what is missing: "not configured" read as "nothing saved" to an
+    // operator whose host, username and password were saved and only the From
+    // address was blank.
+    if let Some(msg) = crate::services::email::smtp_missing_message(
+        &crate::services::email::smtp_missing_fields(&map),
+    ) {
+        return Err(err(StatusCode::BAD_REQUEST, &msg));
     }
 
     let agent_body = serde_json::json!({
