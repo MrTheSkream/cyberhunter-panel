@@ -652,6 +652,21 @@ catch-all, forward-to) are validated against a strict character set and return
 
 ---
 
+## Recovery access (6 endpoints)
+
+Admin-only, for the panel's own server. A restricted account an external NAS (Synology Active Backup for Business) uses to pull backups over SSH/rsync, read-only, in a bubblewrap jail. The password is passed through to `chpasswd` and never stored or logged. Errors are `{"error": "<French message>"}`: 400 invalid value, 409 state conflict (hand-made setup not adopted yet, account not managed), 422 configuration refused by `sshd -t`/`visudo` (previous files restored).
+
+| Method | Path | Purpose |
+|--------|------|---------|
+| GET | `/api/recovery-access` | Settings + live state: password status, key fingerprints, last pull, recent journal events, hand-made setup detection |
+| PUT | `/api/recovery-access` | Save and apply (account, exposed folders, allowed source IPs, the whole SSH key set, staleness alert threshold) |
+| DELETE | `/api/recovery-access` | Disable: remove the sshd/sudoers/wrapper files, reload sshd, lock the password (account and home kept) |
+| POST | `/api/recovery-access/password` | Set the account password (204) |
+| POST | `/api/recovery-access/password/lock` | Lock the account password (204) |
+| POST | `/api/recovery-access/adopt` | Take over the hand-made `nas-pull` setup in one validated step (same account, folders and journal tag; `/etc/shadow` untouched) |
+
+---
+
 ## Extensions (7 endpoints)
 
 ### `POST /api/extensions`

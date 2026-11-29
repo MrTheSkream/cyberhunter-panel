@@ -1,0 +1,27 @@
+#!/bin/sh
+CMD="${1:-}"
+logger -t nas-pull "commande: $CMD"
+case "$CMD" in
+  "rsync --server --sender "*) ;;
+  *) logger -t nas-pull "refusée"; echo "nas-pull : seule la lecture rsync est autorisée" >&2; exit 1 ;;
+esac
+case "$CMD" in
+  *[\;\|\&\`\$\<\>\(\)\\\"\']*) logger -t nas-pull "refusée (caractères)"; echo "nas-pull : commande refusée" >&2; exit 1 ;;
+esac
+for w in $CMD; do
+  case "$w" in
+    --remove-source-files*|--delete*|--log-file*|--write-batch*|--only-write-batch*|--rsync-path*|--files-from*|--temp-dir*|-T)
+      logger -t nas-pull "refusée (option $w)"; echo "nas-pull : option refusée" >&2; exit 1 ;;
+  esac
+done
+set -f
+exec /usr/bin/bwrap \
+  --ro-bind /usr /usr \
+  --symlink usr/bin /bin --symlink usr/sbin /sbin --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
+  --ro-bind /var/backups/dockpanel /data \
+  --ro-bind /home/bastien/projects /projects \
+  --ro-bind /home/bastien/apps /apps \
+  --proc /proc --dev /dev --tmpfs /tmp \
+  --unshare-pid --unshare-ipc --unshare-uts --unshare-net --unshare-cgroup \
+  --die-with-parent --new-session --clearenv --setenv PATH /usr/bin --chdir /data \
+  -- $CMD

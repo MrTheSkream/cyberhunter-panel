@@ -34,6 +34,7 @@ pub mod server_utils;
 pub mod service_installer;
 pub mod services;
 pub mod sftp;
+pub mod recovery_access; // pull access for an external NAS
 pub mod smtp;
 pub mod staging;
 pub mod ssl;

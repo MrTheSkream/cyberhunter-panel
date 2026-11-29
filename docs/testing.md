@@ -372,7 +372,7 @@ found things from coming back.
 
 **On every commit** (`ci.yml`, `codeql.yml`):
 
-- **2016 unit tests** across the crates - 1043 in the backend, 973 in the agent.
+- **2044 unit tests** across the crates - 1051 in the backend, 993 in the agent.
   (The CLI crate carries none of its own today.) Re-derive rather than trust
   this line: `for c in agent backend cli; do (cd panel/$c && cargo test
   --release); done` and sum the `test result:` lines. Nothing recomputes this
@@ -387,9 +387,12 @@ found things from coming back.
   a real 1960. The paragraph above correctly names the
   reason - nothing recomputes it - so the warning was not the missing part.
   Treat every figure on this page that no suite re-derives as suspect by
-  default, and note that eight unit tests are `#[ignore]`d and therefore
+  default, and note that nine unit tests are `#[ignore]`d and therefore
   excluded from the count above: they need a Docker daemon and are described
-  under the drills.
+  under the drills. One of them is the artifact dump of
+  `tests/recovery-access-docker-it.sh`, which installs the recovery-access files
+  in a privileged ubuntu:24.04 container and proves with real logins and rsync
+  pulls that the source-IP restriction, the jail and the rollback hold.
 - **`cargo audit` on all three crates, enforcing.** A real advisory fails the
   build. One accepted, upstream-blocked item is ignored narrowly, in a
   committed config, with the reason written down.
