@@ -6,6 +6,48 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Feature: Recovery access — pull account for an external NAS (Backup Manager > Accès de récupération)
+
+An external NAS (e.g. Synology Active Backup for Business) can now pull the server's backups over
+SSH/rsync through an account the panel manages, instead of a hand-built setup.
+
+- **Read-only, jailed — the sandbox is the security boundary.** Active Backup for Business always
+  sends `-s` (`--protect-args`): the real file list and most options travel inside the rsync
+  protocol, not in the SSH command, so the command filter only sees the outer shape and is best
+  effort (an allowlist: `rsync --server --sender`, one short-flag word, then `.` and absolute
+  paths; long options, delete/remove-source-files/rsync-path/… and shell metacharacters refused).
+  What contains a session is bubblewrap: each exposed directory bound read-only at `/<name>`, no
+  network, separate pid/ipc/uts/cgroup namespaces, every capability dropped except
+  `CAP_DAC_READ_SEARCH` (to read other owners' files inside the exposed folders) and
+  `no_new_privs`. The bind list lives in a root-owned config file and every folder is re-checked
+  at each pull (`realpath` must match, forbidden directories refused).
+- **Forbidden folders:** `/`, system and panel directories and anything under them or above them
+  (`/etc`, `/usr`, `/var/log`, `/var/lib/docker`, `/var/lib/mysql`, `/var/lib/dockpanel`, …);
+  `/home`, `/var/backups`, `/srv`, `/opt` themselves (a folder below them is fine, except a whole
+  home directory) and any `.ssh`/`.gnupg` path.
+- **One sshd Match block** (`98-dockpanel-recovery.conf`): optional source-IP restriction
+  (`AllowUsers user@ip|cidr`, plus `from=` on keys), keys in a root-owned `AuthorizedKeysFile`
+  with `restrict`, password auth only while a password is set, no TTY/forwarding/tunnel.
+- **Lockout-safe apply:** staged files are checked with `visudo -cf` and `sshd -t`, the effective
+  configuration is read back with `sshd -T` (ForceCommand, AuthorizedKeysFile, password auth and
+  every forwarding/TTY/tunnel setting must be what the panel wrote), and every file is restored
+  on any failure before sshd is reloaded.
+- **Password** set from the UI via `chpasswd -e` (SHA-512-crypt, 100 000 rounds, hashed in the
+  agent), never stored or logged.
+- **Adoption** of an existing hand-made `nas-pull` setup: one atomic step replaces its sshd,
+  sudoers and wrapper files, keeps the account, its exposed paths, its journal tag and its
+  password (shadow untouched), and imports the valid keys of its `~/.ssh/authorized_keys`.
+  Refused (409) if the hand-made wrapper uses a bwrap option outside the known read-only set.
+  Changes are refused (409) until the hand-made setup is adopted.
+- **Monitoring:** last pull and recent events from the journal, and a `recovery_access_stale`
+  warning alert when no pull happened within the configured number of hours (auto-resolved on the
+  next pull).
+- **Disabling** removes the files, leaves a deny-only Match block (`DenyUsers`, no keys, no
+  forwarding), locks the password and sets a nologin shell (the previous one is restored on the
+  next enable); the Linux account and its home are kept.
+- The last pull is read from root-written journal lines only (`_UID=0`), so a local user's
+  `logger` cannot fake one.
+
 ### Fix: the panel's Fail2Ban jails monitored no file on a systemd-default fail2ban
 
 Found on Ubuntu 24.04, whose fail2ban defaults to `backend = systemd`. A jail that inherits

@@ -855,6 +855,7 @@ pub const SUPPRESSIBLE_ALERT_TYPES: &[&str] = &[
     "gpu_vram",
     "backup_failure",
     "backup_verification_failed",
+    "recovery_access_stale",
     "cron_failure",
     "ssl_expiry",
     "ssl_renewal_failure",

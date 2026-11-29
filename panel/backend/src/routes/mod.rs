@@ -36,6 +36,7 @@ pub mod drift;
 pub mod security;
 pub mod security_scans;
 pub mod servers;
+pub mod recovery_access;
 pub mod server_ips;
 pub mod settings;
 pub mod stacks;
@@ -1349,6 +1350,11 @@ pub fn router() -> Router<AppState> {
         .route("/api/security/users/{id}/verify-email", post(security::verify_user_email))
         // Security Scanning
         // FTP server (vsftpd, feature 6)
+        // Recovery access: pull account for an external NAS (admin-only, local server)
+        .route("/api/recovery-access", get(recovery_access::get).put(recovery_access::put).delete(recovery_access::disable))
+        .route("/api/recovery-access/password", post(recovery_access::set_password))
+        .route("/api/recovery-access/password/lock", post(recovery_access::lock_password))
+        .route("/api/recovery-access/adopt", post(recovery_access::adopt))
         .route("/api/ftp/status", get(ftp::status))
         .route("/api/ftp/install", post(ftp::install))
         .route("/api/ftp/uninstall", post(ftp::uninstall))

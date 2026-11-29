@@ -66,6 +66,12 @@ pub async fn run(pool: PgPool, agents: AgentRegistry, mut shutdown_rx: tokio::sy
                     if tick_count % 2 == 1 {
                         check_container_health(&pool, member).await;
                     }
+
+                    // Recovery access (pull account for an external NAS): one settings
+                    // row for the panel's own server, checked every 10 minutes.
+                    if tick_count % 10 == 0 && member.is_local {
+                        check_recovery_access(&pool, member).await;
+                    }
                 }
 
                 // GAP 9: Escalate unacknowledged firing alerts older than 15 minutes
@@ -1701,6 +1707,106 @@ async fn check_service_health(pool: &PgPool, member: &FleetMember) {
                 .await;
             }
         }
+    }
+}
+
+// ─── Recovery access staleness ──────────────────────────────────────────
+
+/// `alert_type` and `state_key` of the "no NAS pull for too long" alert.
+pub const RECOVERY_ACCESS_ALERT: &str = "recovery_access_stale";
+const RECOVERY_ACCESS_KEY: &str = "recovery_access";
+
+/// Fires once when the external NAS has not pulled for `alert_after_hours`
+/// (measured from the newest of the last accepted pull and the enable time),
+/// and resolves on the first tick after a pull is seen again - or as soon as
+/// the access is disabled or the threshold cleared. The `firing` stamp is only
+/// written once the alert was actually recorded (see `fire_alert_with_retry`).
+/// An agent that cannot be asked changes nothing: no fire, no resolve.
+async fn check_recovery_access(pool: &PgPool, member: &FleetMember) {
+    use crate::routes::recovery_access::{load, staleness, Staleness};
+    let Ok(row) = load(pool).await else { return };
+    let firing: bool = sqlx::query_scalar::<_, String>(
+        "SELECT current_state FROM alert_state WHERE server_id = $1 AND alert_type = $2 AND state_key = $3",
+    )
+    .bind(member.id)
+    .bind(RECOVERY_ACCESS_ALERT)
+    .bind(RECOVERY_ACCESS_KEY)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()
+    .as_deref()
+        == Some("firing");
+
+    let watched = row.enabled && row.managed && row.alert_after_hours.is_some();
+    let verdict = if !watched {
+        Staleness::Off
+    } else {
+        let path = format!("/recovery-access/status?username={}", urlencoding::encode(&row.username));
+        let live = match member.agent.get(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::debug!("Recovery access staleness check skipped: {e}");
+                return;
+            }
+        };
+        if !live["managed"].as_bool().unwrap_or(false) {
+            return;
+        }
+        let last_pull = live["last_pull"]["at"]
+            .as_str()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|d| d.with_timezone(&chrono::Utc));
+        staleness(chrono::Utc::now(), true, row.alert_after_hours, row.enabled_at, last_pull)
+    };
+
+    match verdict {
+        Staleness::Stale { hours } if !firing => {
+            let title = format!("Accès de récupération : aucune sauvegarde du NAS depuis {hours} h sur {}", member.name);
+            let message = format!(
+                "Le compte {} n'a effectué aucune lecture rsync depuis {hours} heures (seuil : {} h). \
+                 Vérifiez la tâche Active Backup du NAS et le journal (journalctl -t {}).",
+                row.username,
+                row.alert_after_hours.unwrap_or_default(),
+                row.username
+            );
+            if fire_alert_with_retry(
+                pool, member.user_id, Some(member.id), None, RECOVERY_ACCESS_ALERT, RECOVERY_ACCESS_KEY,
+                "warning", &title, &message,
+            )
+            .await
+            {
+                let _ = sqlx::query(
+                    "INSERT INTO alert_state (server_id, alert_type, state_key, current_state, fired_at, last_notified_at) \
+                     VALUES ($1, $2, $3, 'firing', NOW(), NOW()) \
+                     ON CONFLICT (server_id, alert_type, state_key) WHERE server_id IS NOT NULL \
+                     DO UPDATE SET current_state = 'firing', fired_at = NOW(), last_notified_at = NOW()",
+                )
+                .bind(member.id)
+                .bind(RECOVERY_ACCESS_ALERT)
+                .bind(RECOVERY_ACCESS_KEY)
+                .execute(pool)
+                .await;
+            }
+        }
+        Staleness::Fresh | Staleness::Off if firing => {
+            let _ = sqlx::query(
+                "UPDATE alert_state SET current_state = 'ok', fired_at = NULL, last_notified_at = NULL \
+                 WHERE server_id = $1 AND alert_type = $2 AND state_key = $3",
+            )
+            .bind(member.id)
+            .bind(RECOVERY_ACCESS_ALERT)
+            .bind(RECOVERY_ACCESS_KEY)
+            .execute(pool)
+            .await;
+            notifications::resolve_alert(
+                pool, member.user_id, Some(member.id), None, RECOVERY_ACCESS_ALERT, RECOVERY_ACCESS_KEY,
+                &format!("Accès de récupération : sauvegardes du NAS reprises sur {}", member.name),
+                &format!("Le compte {} a de nouveau été lu par le NAS (ou la surveillance a été désactivée).", row.username),
+            )
+            .await;
+        }
+        _ => {}
     }
 }
 
