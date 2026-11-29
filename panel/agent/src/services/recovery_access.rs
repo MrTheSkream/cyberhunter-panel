@@ -959,26 +959,31 @@ pub async fn status(username_hint: Option<&str>) -> serde_json::Value {
     })
 }
 
-/// Resolve each host path on the REAL filesystem (`/home` is hidden from the
-/// agent by ProtectHome), require an existing directory, and re-check the
-/// canonical path against the forbidden roots and the alphabet.
-async fn resolve_paths(paths: &[PathSpec]) -> Result<Vec<PathSpec>, RaError> {
-    const SCRIPT: &str = r#"for p; do
+/// Root helper of [`resolve_paths`]: one line per argument, `DIR <canonical>`,
+/// `NOTDIR` or `MISSING`.
+pub const RESOLVE_SCRIPT: &str = r#"for p; do
   if r=$(realpath -e -- "$p" 2>/dev/null); then
     if [ -d "$r" ]; then echo "DIR $r"; else echo "NOTDIR"; fi
   else
     echo "MISSING"
   fi
 done"#;
+
+/// Resolve each host path on the REAL filesystem (`/home` is hidden from the
+/// agent by ProtectHome), require an existing directory, and re-check the
+/// canonical path against the forbidden roots and the alphabet.
+async fn resolve_paths(paths: &[PathSpec]) -> Result<Vec<PathSpec>, RaError> {
+    // Run from a staged file, not as a multi-line systemd-run argument.
+    let stage = new_stage()?;
+    write_stage(&stage, "resolve.sh", RESOLVE_SCRIPT)?;
     let mut cmd = safe_command_unsandboxed("sh", &[]);
-    cmd.args(["-c", SCRIPT, "sh"]);
+    cmd.arg(stage.join("resolve.sh"));
     for p in paths {
         cmd.arg(&p.host_path);
     }
-    let out = cmd
-        .output_with_timeout(std::time::Duration::from_secs(30))
-        .await
-        .map_err(RaError::Failed)?;
+    let out = cmd.output_with_timeout(std::time::Duration::from_secs(30)).await;
+    let _ = std::fs::remove_dir_all(&stage);
+    let out = out.map_err(RaError::Failed)?;
     let text = String::from_utf8_lossy(&out.stdout).to_string();
     let lines: Vec<&str> = text.lines().collect();
     if lines.len() != paths.len() {
@@ -1051,10 +1056,13 @@ fn new_stage() -> Result<std::path::PathBuf, RaError> {
 /// Run the root script; on success reload sshd, and if THAT fails, restore
 /// the backed-up files and reload again.
 async fn run_transaction(stage: &std::path::Path, mode: &str, legacy: bool, user: &str) -> Result<(), RaError> {
-    let script = render_apply_script();
+    // Run by path, exactly as the Docker integration test runs it: a
+    // multi-line script never travels as a systemd-run argument.
+    write_stage(stage, "apply.sh", &render_apply_script())?;
     let stage_s = stage.to_string_lossy().to_string();
+    let script = format!("{stage_s}/apply.sh");
     let out = safe_command_unsandboxed("sh", &[])
-        .args(["-c", &script, "sh", &stage_s, mode, if legacy { "1" } else { "0" }, user])
+        .args([script.as_str(), stage_s.as_str(), mode, if legacy { "1" } else { "0" }, user])
         .output_with_timeout(std::time::Duration::from_secs(90))
         .await
         .map_err(RaError::Failed)?;
@@ -1065,16 +1073,19 @@ async fn run_transaction(stage: &std::path::Path, mode: &str, legacy: bool, user
             Some(10) | Some(11) | Some(12) => RaError::Rejected(format!(
                 "Configuration refusée, les fichiers précédents ont été restaurés : {msg}"
             )),
-            _ => RaError::Failed(format!("Les fichiers précédents ont été restaurés : {msg}")),
+            Some(20) | Some(21) => RaError::Rejected(format!(
+                "Installation impossible, les fichiers précédents ont été restaurés : {msg}"
+            )),
+            _ => RaError::Failed(format!("Échec de l'installation : {msg}")),
         });
     }
     if let Err(e) = reload_sshd().await {
         let _ = safe_command_unsandboxed("sh", &[])
-            .args(["-c", &script, "sh", &stage_s, "restore", "0", user])
+            .args([script.as_str(), stage_s.as_str(), "restore", "0", user])
             .output_with_timeout(std::time::Duration::from_secs(60))
             .await;
         let _ = reload_sshd().await;
-        return Err(RaError::Failed(format!("{e} ; les fichiers précédents ont été restaurés.")));
+        return Err(RaError::Rejected(format!("{e} ; les fichiers précédents ont été restaurés.")));
     }
     Ok(())
 }
@@ -1679,6 +1690,7 @@ mod tests {
         w("conf", render_wrapper_conf(&user, &user, &paths));
         w("keys", render_authorized_keys(&keys, &ips));
         w("apply.sh", render_apply_script());
+        w("resolve.sh", RESOLVE_SCRIPT.to_string());
         let pw = env("RA_PASSWORD");
         if !pw.is_empty() {
             validate_password(&pw).unwrap();

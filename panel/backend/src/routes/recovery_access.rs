@@ -665,6 +665,17 @@ pub async fn disable(
     headers: HeaderMap,
 ) -> Result<StatusCode, ApiError> {
     let row = load(&state.db).await.map_err(|e| internal_error("recovery access", e))?;
+    if !row.managed {
+        // Same rule as PUT: the hand-made files are only ever touched through
+        // an adoption, never deleted from under the NAS by a stray disable.
+        let l = live(&state, &row).await?;
+        if l["legacy_detected"].as_bool().unwrap_or(false) && !l["managed"].as_bool().unwrap_or(false) {
+            return Err(err(
+                StatusCode::CONFLICT,
+                "Une configuration manuelle (nas-pull) est présente sur ce serveur : adoptez-la d'abord.",
+            ));
+        }
+    }
     let body = if row.managed {
         serde_json::json!({ "username": row.username })
     } else {

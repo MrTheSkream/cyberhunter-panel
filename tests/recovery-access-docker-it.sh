@@ -121,6 +121,11 @@ check "sshd -T: allowusers lists only the allowed sources" test "$ALLOWUSERS" = 
 refute "sshd -T: 127.0.0.3 is not in allowusers" grep -qi "^allowusers $U@127.0.0.3" <<<"$T_OTHER"
 hup
 
+echo "── 2b. path resolution helper (the agent's realpath step) ──"
+mkdir -p /srv && ln -sfn /etc /srv/etclink
+RES=$(sh /stage/resolve.sh /var/backups/dockpanel /home/bastien/projects/ /srv/etclink /nope /etc/hostname)
+check "resolve.sh: canonical dirs, symlink followed, missing and non-dir reported" test "$RES" = "$(printf 'DIR /var/backups/dockpanel\nDIR /home/bastien/projects\nDIR /etc\nMISSING\nNOTDIR')"
+
 echo "── 3./4. real logins and pulls ──"
 check "password pull from allowed 127.0.0.2 (legacy password kept)" pw_pull 127.0.0.2 "$LEGACY_PW" /tmp/p1
 check "pulled the data folder content" test "$(cat /tmp/p1/db/dump.sql)" = backup-1
@@ -159,6 +164,12 @@ check "visudo failure -> exit 10" test "$rc" = 10
 check "nothing changed after visudo refusal" test "$(snap)" = "$BEFORE"
 
 echo "── 6. modes ──"
+dump RA_IPS=127.0.0.2/31 RA_PW_AUTH=1 RA_KEYS="$(cat /root/k.pub)"
+check "network apply (127.0.0.2/31)" apply apply 0 "$U"; hup
+check "network: password pull from 127.0.0.3 (inside /31)" pw_pull 127.0.0.3 "$LEGACY_PW" /tmp/n1
+check "network: key pull from 127.0.0.3 (inside /31)" key_pull 127.0.0.3 /tmp/n2
+refute "network: password pull from 127.0.0.4 refused" pw_pull 127.0.0.4 "$LEGACY_PW" /tmp/n3
+refute "network: key pull from 127.0.0.4 refused" key_pull 127.0.0.4 /tmp/n4
 dump RA_IPS=127.0.0.2 RA_PW_AUTH=0 RA_KEYS="$(cat /root/k.pub)"
 check "key-only apply" apply apply 0 "$U"; hup
 refute "key-only: password login refused" pw_pull 127.0.0.2 "$LEGACY_PW" /tmp/m1
