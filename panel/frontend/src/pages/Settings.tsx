@@ -1297,7 +1297,7 @@ export default function Settings() {
             </div>
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
               <div>
-                <label htmlFor="smtp_host" className="block text-sm font-medium text-dark-100 mb-1">Host <span className="text-red-400" aria-hidden="true">*</span></label>
+                <label htmlFor="smtp_host" className="block text-sm font-medium text-dark-100 mb-1">Host <span aria-hidden="true">*</span></label>
                 <input
                   id="smtp_host"
                   aria-required="true"
@@ -1335,7 +1335,7 @@ export default function Settings() {
             </div>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div>
-                <label htmlFor="smtp_user" className="block text-sm font-medium text-dark-100 mb-1">Username <span className="text-red-400" aria-hidden="true">*</span></label>
+                <label htmlFor="smtp_user" className="block text-sm font-medium text-dark-100 mb-1">Username <span aria-hidden="true">*</span></label>
                 <input
                   id="smtp_user"
                   aria-required="true"
@@ -1347,7 +1347,7 @@ export default function Settings() {
                 />
               </div>
               <div>
-                <label htmlFor="smtp_pass" className="block text-sm font-medium text-dark-100 mb-1">Password <span className="text-red-400" aria-hidden="true">*</span></label>
+                <label htmlFor="smtp_pass" className="block text-sm font-medium text-dark-100 mb-1">Password <span aria-hidden="true">*</span></label>
                 <input
                   id="smtp_pass"
                   aria-required="true"
@@ -1361,7 +1361,7 @@ export default function Settings() {
             </div>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div>
-                <label htmlFor="smtp_from" className="block text-sm font-medium text-dark-100 mb-1">From Address <span className="text-red-400" aria-hidden="true">*</span></label>
+                <label htmlFor="smtp_from" className="block text-sm font-medium text-dark-100 mb-1">From Address <span aria-hidden="true">*</span></label>
                 <input
                   id="smtp_from"
                   aria-required="true"
