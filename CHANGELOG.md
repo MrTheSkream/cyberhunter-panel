@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Changed: default escalation re-pages critical alerts only
+
+Without an escalation policy, an unacknowledged alert was re-sent every 30 minutes whatever its
+severity, so a single warning (a vulnerability-scan finding, a disk trend) left unattended turned
+into a mail every half hour. The default cadence now repeats **critical** alerts only; warning and
+info alerts are notified once. Rules with an escalation policy are unchanged (the chain, then its
+30-minute fallback, still applies to every severity).
+
 ### Feature: Recovery access — pull account for an external NAS (Backup Manager > Accès de récupération)
 
 An external NAS (e.g. Synology Active Backup for Business) can now pull the server's backups over

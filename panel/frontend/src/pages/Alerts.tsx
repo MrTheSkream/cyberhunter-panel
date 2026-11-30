@@ -1294,7 +1294,8 @@ function PoliciesTab({ onMessage }: { onMessage: (m: { text: string; type: strin
               alert does not go quiet - it keeps re-paging that step's route
               every 30 minutes until someone acknowledges or resolves it.
               Attach a policy under Settings → Notifications; without one,
-              alerts re-page every 30 minutes once they are 15 minutes old.
+              critical alerts re-page every 30 minutes once they are 15
+              minutes old, and warnings are sent once.
             </p>
           </div>
           <button

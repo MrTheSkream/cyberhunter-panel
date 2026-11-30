@@ -2192,12 +2192,19 @@ fn escalation_decision(
     }
 }
 
+/// Whether an alert with no escalation policy is re-paged on the default
+/// 30-minute cadence. Only criticals are; everything else is notified once.
+fn default_cadence_repages(severity: &str) -> bool {
+    severity == "critical"
+}
+
 /// Re-notify for unacknowledged firing alerts.
 ///
 /// Phase 4 W3: two paths.
 /// - When the owning `alert_rules` row has `escalation_policy_id IS NULL`, the
-///   pre-W3 behaviour is preserved exactly: re-page every 30 min for alerts
-///   older than 15 min. The W3 ship also folds in the W2 runbook payload here
+///   default cadence applies: re-page every 30 min for CRITICAL alerts older
+///   than 15 min; other severities are notified once, on fire. The W3 ship also
+///   folds in the W2 runbook payload here
 ///   - bare `send_notification` was leaving the runbook excerpt + URL out of
 ///   escalation pages even though `try_fire_alert` carried them on the
 ///   original fire.
@@ -2212,10 +2219,8 @@ fn escalation_decision(
 ///   That fallback is the whole point. Terminating for good made attaching a
 ///   policy strictly worse than attaching none - and the policy editor seeded
 ///   one step by default, so the ordinary outcome of building a policy was a
-///   single page on a firing critical and then silence. The operator-facing
-///   documentation has always promised a repeating cadence for every alert;
-///   this is the path that makes that true rather than the sentence that
-///   explained it away.
+///   single page on a firing critical and then silence. This fallback applies
+///   to every severity: attaching a policy is how warnings are made to repeat.
 async fn check_escalations(pool: &PgPool) {
     #[derive(sqlx::FromRow)]
     struct EscalationRow {
@@ -2244,6 +2249,12 @@ async fn check_escalations(pool: &PgPool) {
     // back, so every eligible row is serviced in turn and none can be crowded out
     // indefinitely. Rows never paged sort by age, and a brand-new row is not
     // eligible for 15 minutes anyway, by which point it competes on equal terms.
+    //
+    // Non-critical rows with no policy never page (`default_cadence_repages`), so
+    // they are left out here: never stamped, they would otherwise pin the head of
+    // the window and starve criticals. The subquery resolves the policy like
+    // `get_user_policy_id`: the server's own rule wins even when its policy is
+    // NULL, and the global rule applies only when there is none.
     const ESCALATION_SWEEP_LIMIT: i64 = 500;
 
     let rows: Vec<EscalationRow> = match sqlx::query_as(
@@ -2252,6 +2263,11 @@ async fn check_escalations(pool: &PgPool) {
          FROM alerts \
          WHERE status = 'firing' AND acknowledged_at IS NULL \
            AND created_at > NOW() - INTERVAL '7 days' \
+           AND (severity = 'critical' OR ( \
+                SELECT r.escalation_policy_id FROM alert_rules r \
+                WHERE r.user_id = alerts.user_id \
+                  AND (r.server_id = alerts.server_id OR r.server_id IS NULL) \
+                ORDER BY r.server_id NULLS LAST LIMIT 1) IS NOT NULL) \
          ORDER BY COALESCE(escalated_at, created_at) ASC \
          LIMIT $1",
     )
@@ -2353,6 +2369,17 @@ async fn check_escalations(pool: &PgPool) {
         // HTML build, dispatch) is skipped for rows that don't page this tick.
         let (step, next_index) = match policy_id {
             None => {
+                // Default cadence re-pages criticals only. A warning or info row
+                // was notified once by try_fire_alert; re-paging it every 30 min
+                // until someone acknowledges it turned every unattended warning
+                // (a vuln scan, a disk trend) into an inbox flood. Operators who
+                // want warnings to repeat attach an escalation policy, whose
+                // branch below is unchanged. The sweep query already leaves
+                // these rows out; this is the rule itself. No page was sent, so
+                // the paged-at stamp is left alone.
+                if !default_cadence_repages(&row.severity) {
+                    continue;
+                }
                 // Pre-W3 default cadence: 15 min unack threshold, 30 min re-page.
                 let age = now - row.created_at;
                 if age < chrono::Duration::minutes(15) {
@@ -2578,6 +2605,16 @@ mod tests {
     #[test]
     fn an_empty_chain_is_terminal() {
         assert_eq!(escalation_decision(&[], 0, 600, None), Terminal);
+    }
+
+    /// With no escalation policy, only criticals repeat. A warning (e.g. a
+    /// vuln-scan finding) must not re-page every 30 minutes until acknowledged.
+    #[test]
+    fn default_cadence_repages_criticals_only() {
+        assert!(default_cadence_repages("critical"));
+        assert!(!default_cadence_repages("warning"));
+        assert!(!default_cadence_repages("info"));
+        assert!(!default_cadence_repages(""));
     }
 
     fn ts(minutes_ago: i64) -> chrono::DateTime<chrono::Utc> {
