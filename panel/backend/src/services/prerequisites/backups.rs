@@ -20,8 +20,8 @@ use uuid::Uuid;
 
 use super::copy::{
     BACKUPS_DEST_CHECK, BACKUPS_DEST_DELETED, BACKUPS_DEST_LOCAL_NO_OPTIONS,
-    BACKUPS_DEST_LOCAL_WITH_OPTIONS, BACKUPS_DEST_UPLOADS, BACKUPS_POLICY_CHECK,
-    BACKUPS_POLICY_NONE, BACKUPS_POLICY_NOTHING, BACKUPS_POLICY_RUNNING,
+    BACKUPS_DEST_LOCAL_WITH_OPTIONS, BACKUPS_DEST_PULLED, BACKUPS_DEST_UPLOADS,
+    BACKUPS_POLICY_CHECK, BACKUPS_POLICY_NONE, BACKUPS_POLICY_NOTHING, BACKUPS_POLICY_RUNNING,
 };
 use super::{PrereqResult, Remediation};
 
@@ -36,6 +36,10 @@ pub struct PolicyDestinationFacts {
     /// How many destinations are configured panel-wide - decides whether the fix
     /// is "pick one" or "create one".
     pub destinations_available: usize,
+    /// When an external NAS last read the backup folder through the recovery
+    /// access, if that covers every backup and is recent enough. `None` when it
+    /// is not set up, is late, or could not be confirmed.
+    pub pulled_at: Option<String>,
 }
 
 /// Check: does this backup policy send its backups anywhere off this server?
@@ -80,6 +84,17 @@ pub fn check_backup_destination(facts: &PolicyDestinationFacts) -> PrereqResult 
                 label: "Edit the policy".to_string(),
                 href: "/backup-orchestrator?tab=policies".to_string(),
             }),
+
+        // Never chose one, but an external NAS fetches the folder: the archives
+        // do leave this server, so "never leave" would be false. A deleted
+        // destination (above) still warns - that upload was asked for.
+        (None, _) if facts.pulled_at.is_some() => BACKUPS_DEST_CHECK.result(
+            &BACKUPS_DEST_PULLED,
+            &[
+                ("policy", name),
+                ("pulled_at", facts.pulled_at.as_deref().unwrap_or_default()),
+            ],
+        ),
 
         // Never chose one. The advice differs by whether there is anything to
         // pick - telling someone to create a destination they already have is
@@ -147,7 +162,21 @@ mod tests {
             destination_exists: false,
             destination_name: None,
             destinations_available: 0,
+            pulled_at: None,
         }
+    }
+
+    #[test]
+    fn a_nas_pull_satisfies_a_local_policy_but_not_a_deleted_destination() {
+        let mut f = facts();
+        f.pulled_at = Some("2026-11-30 04:00 UTC".into());
+        let r = check_backup_destination(&f);
+        assert_eq!(r.state, PrereqState::Satisfied);
+        assert!(r.detail.contains("2026-11-30 04:00 UTC"));
+        assert!(!r.detail.contains('{') && !r.title.contains('{'));
+
+        f.destination_id = Some(Uuid::nil());
+        assert_eq!(check_backup_destination(&f).state, PrereqState::Unsatisfied);
     }
 
     #[test]

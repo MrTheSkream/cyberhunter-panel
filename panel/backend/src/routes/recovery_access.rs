@@ -784,9 +784,83 @@ pub fn staleness(
     }
 }
 
+/// Where the panel's agent writes every backup (BACKUP_DIR in the agent).
+const BACKUP_DIR: &str = "/var/backups/dockpanel";
+/// How recent a pull must be when no staleness threshold is set.
+const DEFAULT_PULL_MAX_AGE_HOURS: i64 = 48;
+
+/// The last accepted pull, when it shows that the backup folder is being
+/// fetched: access enabled and managed, the whole folder exposed, and a pull
+/// younger than the staleness threshold. Unlike [`staleness`], the enable time
+/// does not count - only a real pull takes backups off the server.
+pub fn recent_backup_pull(row: &SettingsRow, live: &serde_json::Value, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    if !row.enabled || !row.managed || !live["managed"].as_bool().unwrap_or(false) {
+        return None;
+    }
+    if !row.path_list().iter().any(|p| p.host_path.trim_end_matches('/') == BACKUP_DIR) {
+        return None;
+    }
+    let at = DateTime::parse_from_rfc3339(live["last_pull"]["at"].as_str()?).ok()?.with_timezone(&Utc);
+    let max = row.alert_after_hours.filter(|h| *h > 0).map_or(DEFAULT_PULL_MAX_AGE_HOURS, i64::from);
+    (now.signed_duration_since(at) < chrono::Duration::hours(max)).then_some(at)
+}
+
+/// [`recent_backup_pull`] for the backup preflight, formatted for display.
+/// `None` on any doubt, so the local-only warning stays. A policy archives its
+/// owner's sites on every server while the NAS only reads this one, so any
+/// other server also means `None`.
+pub async fn backups_pulled_at(state: &AppState) -> Option<String> {
+    let row = load(&state.db).await.ok()?;
+    if !row.enabled || !row.managed {
+        return None;
+    }
+    let (remote,): (bool,) = sqlx::query_as("SELECT EXISTS (SELECT 1 FROM servers WHERE is_local IS NOT TRUE)")
+        .fetch_one(&state.db)
+        .await
+        .ok()?;
+    if remote {
+        return None;
+    }
+    let l = live(state, &row).await.ok()?;
+    recent_backup_pull(&row, &l, Utc::now()).map(|at| at.format("%Y-%m-%d %H:%M UTC").to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_backup_pull_counts_only_when_recent_and_covering() {
+        let now = Utc::now();
+        let live = |hours: i64| serde_json::json!({
+            "managed": true,
+            "last_pull": { "at": (now - chrono::Duration::hours(hours)).to_rfc3339(), "command": "rsync" },
+        });
+        let mut r = row();
+        r.enabled = true;
+        r.managed = true;
+        r.enabled_at = Some(now);
+        r.alert_after_hours = Some(30);
+        r.paths = r#"[{"name":"data","host_path":"/var/backups/dockpanel"}]"#.into();
+        assert!(recent_backup_pull(&r, &live(16), now).is_some());
+        assert!(recent_backup_pull(&r, &live(30), now).is_none(), "late");
+        r.alert_after_hours = None;
+        assert!(recent_backup_pull(&r, &live(47), now).is_some());
+        assert!(recent_backup_pull(&r, &live(48), now).is_none(), "default limit");
+        // Just enabled, never pulled.
+        let never = serde_json::json!({ "managed": true, "last_pull": null });
+        assert!(recent_backup_pull(&r, &never, now).is_none());
+        let unmanaged = serde_json::json!({ "managed": false, "last_pull": live(1)["last_pull"] });
+        assert!(recent_backup_pull(&r, &unmanaged, now).is_none());
+
+        for paths in [r#"[{"name":"d","host_path":"/var/backups/dockpanel/sites"}]"#, r#"[{"name":"d","host_path":"/srv/x"}]"#, "[]"] {
+            let mut p = r.clone();
+            p.paths = paths.into();
+            assert!(recent_backup_pull(&p, &live(1), now).is_none(), "{paths}");
+        }
+        r.enabled = false;
+        assert!(recent_backup_pull(&r, &live(1), now).is_none());
+    }
 
     const ED: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl nas@backup";
 

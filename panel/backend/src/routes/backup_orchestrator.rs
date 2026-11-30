@@ -490,6 +490,13 @@ pub async fn preflight(
     .await
     .map_err(|e| internal_error("preflight policies", e))?;
 
+    // Only asked when it can change an answer: some policy has no destination.
+    let pulled_at = if policies.iter().any(|(_, dest, _)| dest.is_none()) {
+        crate::routes::recovery_access::backups_pulled_at(&state).await
+    } else {
+        None
+    };
+
     let mut checks = vec![check_any_policy_enabled(policies.len(), sites as usize)];
 
     for (name, destination_id, destination_name) in policies {
@@ -499,6 +506,7 @@ pub async fn preflight(
             destination_id,
             destination_name,
             destinations_available: destinations as usize,
+            pulled_at: pulled_at.clone(),
         }));
     }
 
