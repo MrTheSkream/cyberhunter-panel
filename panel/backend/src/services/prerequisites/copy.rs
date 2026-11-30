@@ -805,6 +805,22 @@ pub static BACKUPS_DEST_UPLOADS: Outcome = Outcome {
     ],
 };
 
+pub static BACKUPS_DEST_PULLED: Outcome = Outcome {
+    id: "pulled_by_nas",
+    state: PrereqState::Satisfied,
+    severity: PrereqSeverity::Info,
+    title: "An external NAS pulls these backups",
+    title_plural: "",
+    detail: "'{policy}' keeps its backups on this server, and an external NAS reads the backup \
+             folder through the recovery access. Last accepted read: {pulled_at}. The panel sees \
+             the read, not its result - check the job on the NAS.",
+    fix: "",
+    vars: &[
+        Var { name: "policy", example: "Nightly" },
+        Var { name: "pulled_at", example: "2026-11-30 04:00 UTC" },
+    ],
+};
+
 pub static BACKUPS_DEST_DELETED: Outcome = Outcome {
     id: "destination_deleted",
     state: PrereqState::Unsatisfied,
@@ -864,6 +880,7 @@ pub static BACKUPS_DEST_CHECK: Prereq = Prereq {
     surfaces: &["Backup Manager → Overview", "`GET /api/backup-orchestrator/preflight`"],
     outcomes: &[
         &BACKUPS_DEST_UPLOADS,
+        &BACKUPS_DEST_PULLED,
         &BACKUPS_DEST_DELETED,
         &BACKUPS_DEST_LOCAL_WITH_OPTIONS,
         &BACKUPS_DEST_LOCAL_NO_OPTIONS,

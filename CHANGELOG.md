@@ -14,6 +14,14 @@ into a mail every half hour. The default cadence now repeats **critical** alerts
 info alerts are notified once. Rules with an escalation policy are unchanged (the chain, then its
 30-minute fallback, still applies to every severity).
 
+### Fixed: "Backups never leave this server" no longer shows while a NAS pulls the backups
+
+The backup check only looked at S3/SFTP destinations, so it kept warning when an external NAS was
+fetching the backups through the recovery access. A policy without a destination now passes when
+the access is enabled, exposes all of `/var/backups/dockpanel`, and had an accepted read within the
+alert threshold (48 h if none is set). It still warns if the NAS is late, if the panel manages
+other servers (the NAS only reads the panel's own), or if a chosen destination was deleted.
+
 ### Feature: Recovery access — pull account for an external NAS (Backup Manager > Accès de récupération)
 
 An external NAS (e.g. Synology Active Backup for Business) can now pull the server's backups over

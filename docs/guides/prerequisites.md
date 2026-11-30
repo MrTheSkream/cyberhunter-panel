@@ -183,6 +183,7 @@ A policy with no destination writes its archives to a directory on the same disk
 | | What CyberHunter - Panel says | What to do |
 |---|---|---|
 | OK | **Backups are copied off this server** - 'Nightly' uploads to wasabi-eu. | Nothing. |
+| OK | **An external NAS pulls these backups** - 'Nightly' keeps its backups on this server, and an external NAS reads the backup folder through the recovery access. Last accepted read: 2026-11-30 04:00 UTC. The panel sees the read, not its result - check the job on the NAS. | Nothing. |
 | Warns | **This policy's backup destination no longer exists** - 'Nightly' is set to upload to a destination that has since been deleted, so its backups are staying on this server. Pick a destination again, or create a new one. | Choose a destination on the policy, or re-create the one that was removed. |
 | Warns | **Backups never leave this server** - 'Nightly' writes its backups to this server's own disk and nowhere else. You already have 2 destination(s) configured - choosing one means these backups survive losing this machine. | Edit the policy and pick one of the destinations you have already configured. |
 | Warns | **Backups never leave this server** - 'Nightly' writes its backups to this server's own disk and nowhere else. That protects you from a bad deploy or a dropped table, but not from losing the server: disk failure, a deleted instance or a compromised host take the backups with the data.  Add an S3 or SFTP destination and select it on this policy. | Add an S3 or SFTP destination, then select it on the policy. |
