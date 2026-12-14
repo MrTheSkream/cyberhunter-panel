@@ -219,6 +219,7 @@ pub fn listener_lines(vhost: &str) -> String {
     for line in vhost.lines() {
         let t = line.trim();
         let wanted = t.starts_with("listen ")
+            || t == "http2 on;"
             || t.starts_with("ssl_certificate ")
             || t.starts_with("ssl_certificate_key ");
         if wanted && !seen.contains(&t) {
@@ -282,6 +283,13 @@ pub fn vhost_paths_for(domain: &str, uses_sites_enabled: bool) -> (String, Strin
             format!("{dir}/{domain}.conf.disabled"),
         )
     }
+}
+
+/// The domain a parked vhost's file name belongs to (`<domain>.conf.disabled`),
+/// for the scanners that walk [`parked_dir`]. The suffix is spelled here and in
+/// [`vhost_paths_for`] only.
+pub fn parked_vhost_domain(file_name: &str) -> Option<&str> {
+    file_name.strip_suffix(".conf.disabled")
 }
 
 /// The in-service path and the parked path for a domain, in that order.
@@ -1063,6 +1071,7 @@ pub fn render_site_config_with(
         resolved.as_ref().unwrap_or(config),
         apache_timeout_s,
         includes,
+        crate::services::http2::mode(),
     )
 }
 
@@ -1110,12 +1119,17 @@ pub fn with_aliases_from_disk(domain: &str, config: &SiteConfig) -> Option<SiteC
 /// block's `access_log` line (the 443 block with SSL), outside every runtime
 /// branch; with neither, the output is byte-identical to the templates
 /// without them.
+///
+/// `http2` is this nginx's HTTP/2 form ([`crate::services::http2::mode`]),
+/// passed in so the rendering never asks the box. It only reaches the TLS
+/// block; [`crate::services::http2::Http2::Off`] renders exactly as before.
 pub fn render_site_config_including(
     templates: &Tera,
     domain: &str,
     config: &SiteConfig,
     apache_timeout_s: Option<u32>,
     includes: crate::services::site_access::SiteIncludes,
+    http2: crate::services::http2::Http2,
 ) -> Result<String, tera::Error> {
     // Validate fields that get inserted into nginx config
     if let Some(ref root) = config.root {
@@ -1208,6 +1222,8 @@ pub fn render_site_config_including(
 
     let ssl = config.ssl.unwrap_or(false);
     ctx.insert("ssl", &ssl);
+    ctx.insert("http2_listen", http2.listen_param());
+    ctx.insert("http2_directive", http2.directive_line());
 
     // 05-import-hestia (W3-V / W3-F). Every fragment is "" when its setting is
     // absent, so an existing site renders byte for byte as before.
@@ -2247,8 +2263,103 @@ php_admin_value[open_basedir] = /var/www/example.com/:/tmp/:/usr/share/php/
         assert_eq!(strip_access_log_off("access_log /var/log/nginx/a.tld.access.log;\n", "a.tld"), None);
     }
 
+    use crate::services::http2::Http2;
     use crate::services::site_access::SiteIncludes;
     const BOTH: SiteIncludes = SiteIncludes { redirects: true, auth: true };
+
+    // ── HTTP/2 on the TLS block ─────────────────────────────────────────
+    //
+    // The form is passed in, so both nginx generations are pinned here
+    // without either being installed.
+
+    fn every_tls_site() -> Vec<(String, SiteConfig)> {
+        let mut out = Vec::new();
+        for runtime in ["static", "php", "proxy", "node"] {
+            for force_ssl in [true, false] {
+                for bind_ip in [Some("192.0.2.10"), None] {
+                    let mut c = php_site(true, None);
+                    c.runtime = runtime.into();
+                    c.ssl = Some(true);
+                    c.force_ssl = Some(force_ssl);
+                    c.bind_ip = bind_ip.map(str::to_string);
+                    out.push((format!("{runtime} force_ssl={force_ssl} bind_ip={bind_ip:?}"), c));
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn http2_listen_param_form_for_nginx_before_1_25_1() {
+        let t = init_templates();
+        for (name, c) in every_tls_site() {
+            let out = render_site_config_including(&t, "example.com", &c, None, SiteIncludes::default(), Http2::ListenParam).unwrap();
+            let tls: Vec<&str> = out.lines().filter(|l| l.trim_start().starts_with("listen ") && l.contains(" ssl")).collect();
+            assert_eq!(tls.len(), 2, "{name}: {tls:?}");
+            assert!(tls.iter().all(|l| l.ends_with(":443 ssl http2;") || l.ends_with("listen 443 ssl http2;")), "{name}: {tls:?}");
+            assert!(!out.contains("http2 on;"), "{name}");
+            // Plain :80 listens never carry it.
+            assert!(out.lines().filter(|l| l.contains(":80;") || l.trim() == "listen 80;").all(|l| !l.contains("http2")), "{name}");
+            assert_eq!(out.matches("http2").count(), 2, "{name}");
+        }
+    }
+
+    #[test]
+    fn http2_directive_form_for_nginx_1_25_1_and_later() {
+        let t = init_templates();
+        for (name, c) in every_tls_site() {
+            let out = render_site_config_including(&t, "example.com", &c, None, SiteIncludes::default(), Http2::Directive).unwrap();
+            assert!(!out.contains("ssl http2"), "{name}: the deprecated form");
+            assert_eq!(out.matches("    http2 on;\n").count(), 1, "{name}");
+            assert!(out.contains("    listen [::]:443 ssl;\n    http2 on;\n"), "{name}");
+        }
+    }
+
+    #[test]
+    fn http2_off_renders_byte_for_byte_as_before() {
+        let t = init_templates();
+        for (name, c) in every_tls_site() {
+            let out = render_site_config_including(&t, "example.com", &c, None, SiteIncludes::default(), Http2::Off).unwrap();
+            assert!(!out.contains("http2"), "{name}");
+            assert!(out.contains(":443 ssl;\n") || out.contains("listen 443 ssl;\n"), "{name}");
+        }
+    }
+
+    /// A fresh render and the startup retrofit of the old render must agree,
+    /// or the retrofit would rewrite every vhost at every start.
+    #[test]
+    fn http2_retrofit_of_an_old_render_equals_a_fresh_render() {
+        let t = init_templates();
+        for (name, c) in every_tls_site() {
+            let before = render_site_config_including(&t, "example.com", &c, None, BOTH, Http2::Off).unwrap();
+            for mode in [Http2::ListenParam, Http2::Directive] {
+                let fresh = render_site_config_including(&t, "example.com", &c, None, BOTH, mode).unwrap();
+                assert_eq!(crate::services::http2::apply(&before, mode).as_deref(), Some(fresh.as_str()), "{name} {mode:?}");
+                assert_eq!(crate::services::http2::apply(&fresh, mode), None, "{name} {mode:?}: idempotent");
+            }
+        }
+        // HTTP-only vhosts have nothing to patch.
+        let mut plain = php_site(true, None);
+        plain.ssl = Some(false);
+        let http = render_site_config_including(&t, "example.com", &plain, None, BOTH, Http2::Directive).unwrap();
+        assert!(!http.contains("http2"));
+        assert_eq!(crate::services::http2::apply(&http, Http2::Directive), None);
+    }
+
+    #[test]
+    fn a_disabled_site_stub_keeps_the_http2_line() {
+        let t = init_templates();
+        let mut c = php_site(true, None);
+        c.ssl = Some(true);
+        c.bind_ip = Some("192.0.2.10".into());
+        let out = render_site_config_including(&t, "example.com", &c, None, SiteIncludes::default(), Http2::Directive).unwrap();
+        let l = listener_lines(&out);
+        assert_eq!(l.matches("http2 on;").count(), 1, "{l}");
+        assert_eq!(vhost_bind_ip(&out), Some("192.0.2.10".parse().unwrap()));
+        let p = render_site_config_including(&t, "example.com", &c, None, SiteIncludes::default(), Http2::ListenParam).unwrap();
+        assert!(listener_lines(&p).contains("listen 192.0.2.10:443 ssl http2;\n"));
+        assert_eq!(vhost_bind_ip(&p), Some("192.0.2.10".parse().unwrap()));
+    }
 
     #[test]
     fn without_include_files_rendering_is_byte_identical_to_before() {
@@ -2256,8 +2367,8 @@ php_admin_value[open_basedir] = /var/www/example.com/:/tmp/:/usr/share/php/
         let old = templates_without_includes();
         for ssl in [false, true] {
             for (name, c) in every_branch(ssl) {
-                let a = render_site_config_including(&new, "example.com", &c, None, SiteIncludes::default()).unwrap();
-                let b = render_site_config_including(&old, "example.com", &c, None, BOTH).unwrap();
+                let a = render_site_config_including(&new, "example.com", &c, None, SiteIncludes::default(), Http2::Off).unwrap();
+                let b = render_site_config_including(&old, "example.com", &c, None, BOTH, Http2::Off).unwrap();
                 assert_eq!(a, b, "ssl={ssl} {name}");
             }
         }
@@ -2272,7 +2383,7 @@ php_admin_value[open_basedir] = /var/www/example.com/:/tmp/:/usr/share/php/
 ";
         for ssl in [false, true] {
             for (name, c) in every_branch(ssl) {
-                let out = render_site_config_including(&t, "example.com", &c, None, BOTH).unwrap();
+                let out = render_site_config_including(&t, "example.com", &c, None, BOTH, Http2::Off).unwrap();
                 assert_eq!(out.matches(block).count(), 1, "ssl={ssl} {name}
 {out}");
                 assert_eq!(out.matches("include /etc/nginx/auth/").count(), 1, "ssl={ssl} {name}");
@@ -2288,7 +2399,7 @@ server {").unwrap();
                 }
                 // Only one of the two.
                 for one in [SiteIncludes { redirects: true, auth: false }, SiteIncludes { redirects: false, auth: true }] {
-                    let out = render_site_config_including(&t, "example.com", &c, None, one).unwrap();
+                    let out = render_site_config_including(&t, "example.com", &c, None, one, Http2::Off).unwrap();
                     assert_eq!(out.contains("include /etc/nginx/redirects/example.com.conf;"), one.redirects);
                     assert_eq!(out.contains("include /etc/nginx/auth/example.com.conf;"), one.auth);
                 }
@@ -2301,9 +2412,9 @@ server {").unwrap();
         let t = init_templates();
         for ssl in [false, true] {
             for (name, c) in every_branch(ssl) {
-                let bare = render_site_config_including(&t, "example.com", &c, None, SiteIncludes::default()).unwrap();
+                let bare = render_site_config_including(&t, "example.com", &c, None, SiteIncludes::default(), Http2::Off).unwrap();
                 for want in [BOTH, SiteIncludes { redirects: true, auth: false }, SiteIncludes { redirects: false, auth: true }] {
-                    let rendered = render_site_config_including(&t, "example.com", &c, None, want).unwrap();
+                    let rendered = render_site_config_including(&t, "example.com", &c, None, want, Http2::Off).unwrap();
                     let inserted = crate::services::site_access::ensure_includes(&bare, "example.com", want)
                         .unwrap()
                         .unwrap();
@@ -2366,7 +2477,7 @@ server {").unwrap();
     }
 
     fn render(t: &Tera, c: &SiteConfig) -> String {
-        render_site_config_including(t, "example.com", c, None, SiteIncludes::default()).unwrap()
+        render_site_config_including(t, "example.com", c, None, SiteIncludes::default(), Http2::Off).unwrap()
     }
 
     #[test]
@@ -2446,13 +2557,13 @@ server {").unwrap();
     fn a_canonical_host_that_is_not_served_is_refused() {
         let t = init_templates();
         let c = with(php_site(true, None), |c| c.canonical_host = Some("www".into()));
-        assert!(render_site_config_including(&t, "example.com", &c, None, SiteIncludes::default()).is_err());
+        assert!(render_site_config_including(&t, "example.com", &c, None, SiteIncludes::default(), Http2::Off).is_err());
         let c = with(php_site(true, None), |c| c.canonical_host = Some("other".into()));
-        assert!(render_site_config_including(&t, "example.com", &c, None, SiteIncludes::default()).is_err());
+        assert!(render_site_config_including(&t, "example.com", &c, None, SiteIncludes::default(), Http2::Off).is_err());
         let c = with(php_site(true, None), |c| c.aliases = Some(names(&["bad name"])));
-        assert!(render_site_config_including(&t, "example.com", &c, None, SiteIncludes::default()).is_err());
+        assert!(render_site_config_including(&t, "example.com", &c, None, SiteIncludes::default(), Http2::Off).is_err());
         let c = with(php_site(true, None), |c| c.php_no_exec_dirs = Some(names(&["/a/../b"])));
-        assert!(render_site_config_including(&t, "example.com", &c, None, SiteIncludes::default()).is_err());
+        assert!(render_site_config_including(&t, "example.com", &c, None, SiteIncludes::default(), Http2::Off).is_err());
     }
 
     #[test]
@@ -2494,14 +2605,14 @@ server {").unwrap();
     fn proxy_options_are_off_by_default_and_render_when_asked() {
         let t = init_templates();
         for ssl in [false, true] {
-            let base = render_site_config_including(&t, "my-app.example.com", &proxied(ssl), None, SiteIncludes::default()).unwrap();
+            let base = render_site_config_including(&t, "my-app.example.com", &proxied(ssl), None, SiteIncludes::default(), Http2::Off).unwrap();
             assert!(!base.contains("proxy_buffering"), "ssl={ssl}");
             assert!(base.contains("proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;"), "ssl={ssl}");
             let on = with(proxied(ssl), |c| {
                 c.proxy_streaming = Some(true);
                 c.proxy_strict_client_ip = Some(true);
             });
-            let out = render_site_config_including(&t, "my-app.example.com", &on, None, SiteIncludes::default()).unwrap();
+            let out = render_site_config_including(&t, "my-app.example.com", &on, None, SiteIncludes::default(), Http2::Off).unwrap();
             assert!(out.contains("proxy_read_timeout 86400;\n        proxy_buffering off;\n        proxy_request_buffering off;\n    }"), "ssl={ssl}\n{out}");
             assert!(out.contains("proxy_set_header X-Forwarded-For $remote_addr;"), "ssl={ssl}");
             assert!(!out.contains("$proxy_add_x_forwarded_for"), "ssl={ssl}");
@@ -2513,7 +2624,7 @@ server {").unwrap();
     #[test]
     fn a_proxied_site_never_doubles_a_header_the_app_sent() {
         let t = init_templates();
-        let out = render_site_config_including(&t, "my-app.example.com", &proxied(true), None, SiteIncludes::default()).unwrap();
+        let out = render_site_config_including(&t, "my-app.example.com", &proxied(true), None, SiteIncludes::default(), Http2::Off).unwrap();
         let pp = crate::services::vhost_extras::permissions_variable("my-app.example.com");
         for (upstream, var) in [
             ("strict_transport_security", "ch_sec_hsts"),
@@ -2531,7 +2642,7 @@ server {").unwrap();
         let long = "casinosbelges.apps.bastiencordier.pro";
         let var = crate::services::vhost_extras::permissions_variable(long);
         for ssl in [false, true] {
-            let o = render_site_config_including(&t, long, &proxied(ssl), None, SiteIncludes::default()).unwrap();
+            let o = render_site_config_including(&t, long, &proxied(ssl), None, SiteIncludes::default(), Http2::Off).unwrap();
             assert!(o.contains(&format!("map $upstream_http_permissions_policy ${var} {{")), "ssl={ssl}");
             assert!(o.contains(&format!("add_header Permissions-Policy ${var} always;")), "ssl={ssl}");
             assert!(!o.contains("ch_sec_pp_casinosbelges"), "ssl={ssl}");

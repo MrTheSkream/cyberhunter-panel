@@ -828,10 +828,10 @@ for conf in /etc/nginx/sites-enabled/dockpanel-panel.conf /etc/nginx/conf.d/dock
     # colon before the port, so it slides straight past a wildcard `listen 443
     # ssl;`. (Its grep does fire - but on the [::]:443 line - which is why the
     # wildcard survived unnoticed.)
-    if grep -qE '^[[:space:]]*listen 443 ssl;' "$conf"; then
+    if grep -qE '^[[:space:]]*listen 443 ssl( http2)?;' "$conf"; then
         PANEL_BIND_IP=$(ip route get 8.8.8.8 2>/dev/null | grep -oP 'src \K\S+' || true)
         if [ -n "$PANEL_BIND_IP" ]; then
-            sed -i -E "s|^([[:space:]]*)listen 443 ssl;|\1listen ${PANEL_BIND_IP}:443 ssl;|" "$conf"
+            sed -i -E "s|^([[:space:]]*)listen 443 ssl( http2)?;|\1listen ${PANEL_BIND_IP}:443 ssl\2;|" "$conf"
             log "Pinned panel :443 listen to ${PANEL_BIND_IP} in $conf (was wildcard; site vhosts could shadow the panel)"
             # A reload cannot move an already-bound 0.0.0.0:443 listener to a
             # specific address - nginx inherits the old socket and the rewrite
@@ -846,15 +846,15 @@ for conf in /etc/nginx/sites-enabled/dockpanel-panel.conf /etc/nginx/conf.d/dock
         NGINX_NEEDS_RELOAD=1
     fi
     if grep -qE 'listen [^;]*:443 ssl' "$conf" && ! grep -qE 'listen \[::\]:443' "$conf"; then
-        sed -i -E '0,/^([[:space:]]*)listen ([^;]*):443 ssl;[[:space:]]*$/{s||\1listen \2:443 ssl;\n\1listen [::]:443 ssl;|}' "$conf"
+        sed -i -E '0,/^([[:space:]]*)listen ([^;]*):443 ssl( http2)?;[[:space:]]*$/{s||\1listen \2:443 ssl\3;\n\1listen [::]:443 ssl\3;|}' "$conf"
         log "Added IPv6 :443 ssl listen to $conf"
         NGINX_NEEDS_RELOAD=1
     fi
     # Strip `ipv6only=on` from panel listens if previously added - site vhosts
     # use plain `[::]:443 ssl;` and nginx rejects mixing the two on a shared socket.
-    if grep -qE 'listen \[::\]:(80|443 ssl) ipv6only=on' "$conf"; then
+    if grep -qE 'listen \[::\]:(80|443 ssl( http2)?) ipv6only=on' "$conf"; then
         sed -i -E 's|^([[:space:]]*)listen \[::\]:80 ipv6only=on;|\1listen [::]:80;|' "$conf"
-        sed -i -E 's|^([[:space:]]*)listen \[::\]:443 ssl ipv6only=on;|\1listen [::]:443 ssl;|' "$conf"
+        sed -i -E 's|^([[:space:]]*)listen \[::\]:443 ssl( http2)? ipv6only=on;|\1listen [::]:443 ssl\2;|' "$conf"
         log "Stripped ipv6only=on from $conf for shared-socket compatibility"
         NGINX_NEEDS_RELOAD=1
     fi
@@ -872,9 +872,9 @@ if [ -d /etc/nginx/sites-enabled ]; then
         case "$(basename "$site_conf")" in
             dockpanel-panel.conf) continue ;;
         esac
-        if grep -qE 'listen \[::\]:(80|443 ssl) ipv6only=on' "$site_conf"; then
+        if grep -qE 'listen \[::\]:(80|443 ssl( http2)?) ipv6only=on' "$site_conf"; then
             sed -i -E 's|^([[:space:]]*)listen \[::\]:80 ipv6only=on;|\1listen [::]:80;|' "$site_conf"
-            sed -i -E 's|^([[:space:]]*)listen \[::\]:443 ssl ipv6only=on;|\1listen [::]:443 ssl;|' "$site_conf"
+            sed -i -E 's|^([[:space:]]*)listen \[::\]:443 ssl( http2)? ipv6only=on;|\1listen [::]:443 ssl\2;|' "$site_conf"
             log "Stripped ipv6only=on from $site_conf for shared-socket compatibility"
             NGINX_NEEDS_RELOAD=1
         fi

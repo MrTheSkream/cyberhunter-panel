@@ -81,6 +81,32 @@ check "the certbot trailing comment survives the rewrite" \
       "$(grep -c 'listen 10.0.0.5:443 ssl; # managed by Certbot' "$TMP/panel.conf")" "1"
 
 echo
+echo "── HTTP/2: the same rewrites must still match once the agent added http2 ──"
+# Since the HTTP/2 retrofit, the agent writes `ssl http2` (nginx < 1.25.1) onto
+# the panel vhost's TLS listens. A wildcard or ipv6only=on line carrying it must
+# still be pinned/stripped, and keep its http2.
+cat > "$TMP/h2.conf" <<'EOF'
+server {
+    listen [::]:443 ssl http2 ipv6only=on; # managed by Certbot
+    listen 443 ssl http2; # managed by Certbot
+}
+EOF
+PIN='s|^([[:space:]]*)listen 443 ssl( http2)?;|\1listen 10.0.0.5:443 ssl\2;|'
+STRIP='s|^([[:space:]]*)listen \[::\]:443 ssl( http2)? ipv6only=on;|\1listen [::]:443 ssl\2;|'
+sed -i -E "$PIN" "$TMP/h2.conf"
+sed -i -E "$STRIP" "$TMP/h2.conf"
+check "the wildcard http2 listen is pinned, http2 kept" \
+      "$(grep -c 'listen 10.0.0.5:443 ssl http2; # managed by Certbot' "$TMP/h2.conf")" "1"
+check "ipv6only=on is stripped from an http2 listen" \
+      "$(grep -c 'listen \[::\]:443 ssl http2; # managed by Certbot' "$TMP/h2.conf")" "1"
+check "setup.sh uses the http2-tolerant pin" \
+      "$(grep -cF 'listen 443 ssl( http2)?;|\1listen ${bind_ip}:443 ssl\2;|' "$SETUP")" "1"
+check "update.sh uses the http2-tolerant pin" \
+      "$(grep -cF 'listen 443 ssl( http2)?;|\1listen ${PANEL_BIND_IP}:443 ssl\2;|' "$UPDATE")" "1"
+check "setup.sh and update.sh use the http2-tolerant ipv6only strip" \
+      "$(cat "$SETUP" "$UPDATE" | grep -cF "$STRIP")" "3"
+
+echo
 echo "── the scripts actually wire it up ──"
 check "setup.sh defines normalize_panel_listen"  "$(grep -c '^normalize_panel_listen()' "$SETUP")" "1"
 check "setup.sh calls it after certbot succeeds" "$(grep -c '^        normalize_panel_listen$' "$SETUP")" "1"
