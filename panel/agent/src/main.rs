@@ -152,6 +152,15 @@ async fn main() {
     // reload only when a file changed, no-op without fail2ban.
     services::fail2ban_jails::reconcile().await;
 
+    // HTTP/2: ask nginx once which form it takes (`listen … ssl http2` before
+    // 1.25.1, `http2 on;` from 1.25.1, nothing without the module), then bring
+    // the vhosts already on disk to it - site vhosts, disabled-site stubs and
+    // parked bodies, and the panel's own vhost. Templates only reach a site
+    // when something re-renders it, and nothing re-renders on upgrade.
+    // Idempotent; declines if nginx -t already fails; one reload or a full revert.
+    tracing::info!("nginx HTTP/2 form: {:?}", services::http2::mode());
+    services::http2::reconcile().await;
+
     // An unknown host name must not receive the first site's certificate or
     // content. Run at every start, which is how setup.sh and update.sh deliver it.
     services::default_vhost::reconcile().await;

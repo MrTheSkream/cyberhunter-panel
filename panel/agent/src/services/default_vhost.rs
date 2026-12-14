@@ -8,6 +8,7 @@
 //! accumulated: it only names addresses some site already uses, which means this
 //! file opens no new socket and a plain reload is always enough.
 
+use super::http2::Http2;
 use crate::safe_cmd::safe_command;
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -272,23 +273,15 @@ fn plan(servers: &[ServerBlock]) -> Plan {
 
 /// `ssl_reject_handshake` arrived in nginx 1.19.4.
 fn supports_reject_handshake(version_output: &str) -> bool {
-    let Some(rest) = version_output.split("nginx/").nth(1) else { return false };
-    let numbers: Vec<u32> = rest
-        .split(|c: char| !c.is_ascii_digit() && c != '.')
-        .next()
-        .unwrap_or_default()
-        .split('.')
-        .filter_map(|n| n.parse().ok())
-        .collect();
-    match numbers.as_slice() {
-        [major, minor, patch, ..] => (*major, *minor, *patch) >= (1, 19, 4),
-        _ => false,
-    }
+    super::http2::nginx_version(version_output).is_some_and(|v| v >= (1, 19, 4))
 }
 
 /// The file's content, or `None` when no address needs covering. A `server`
 /// block without a `listen` would bind `*:80`, so empty blocks are left out.
-fn render(plan: &Plan, reject_handshake: bool) -> Option<String> {
+///
+/// `http2` is this nginx's HTTP/2 form: the TLS catch-all's listens follow the
+/// sites' own, so every `:443 ssl` listen on the box reads the same.
+fn render(plan: &Plan, reject_handshake: bool, http2: Http2) -> Option<String> {
     let mut out = String::new();
     if !plan.http.is_empty() {
         out.push_str("server {\n");
@@ -309,8 +302,9 @@ fn render(plan: &Plan, reject_handshake: bool) -> Option<String> {
         }
         out.push_str("server {\n");
         for addr in &plan.https {
-            out.push_str(&format!("    listen {} ssl default_server;\n", addr.spec()));
+            out.push_str(&format!("    listen {} ssl{} default_server;\n", addr.spec(), http2.listen_param()));
         }
+        out.push_str(http2.directive_line());
         // ssl_protocols: the default server of a socket can decide the protocols
         // offered to every site on it. `return` answers a client that completed
         // the handshake with a known SNI and then sent an unknown Host.
@@ -356,7 +350,7 @@ pub async fn sync() -> bool {
              unknown names on port 443 still reach the first site"
         );
     }
-    let desired = render(&plan, reject_handshake);
+    let desired = render(&plan, reject_handshake, super::http2::mode());
     let current = std::fs::read_to_string(DEFAULT_VHOST_PATH).ok();
     if desired == current {
         return false;
@@ -430,7 +424,7 @@ mod tests {
 
     #[test]
     fn the_output_answers_unknown_names_as_specified() {
-        let out = render(&plan_of(SITE), true).unwrap();
+        let out = render(&plan_of(SITE), true, Http2::Off).unwrap();
         for line in [
             "listen 192.168.250.15:80 default_server;",
             "listen [::]:80 default_server;",
@@ -446,7 +440,7 @@ mod tests {
 
     #[test]
     fn acme_challenges_stay_reachable_on_port_80() {
-        let out = render(&plan_of(SITE), true).unwrap();
+        let out = render(&plan_of(SITE), true, Http2::Off).unwrap();
         let acme = out.find("location ^~ /.well-known/acme-challenge/").expect("acme location");
         assert!(out[acme..].contains("root /var/www/acme;"));
         // A server-level return would run before any location is chosen.
@@ -458,7 +452,7 @@ mod tests {
     fn the_panel_port_is_never_touched() {
         let p = plan_of("server {\n    listen 8443 ssl;\n    server_name _;\n}\n");
         assert_eq!(p, Plan::default());
-        assert_eq!(render(&p, true), None, "no address means no file, not an empty server");
+        assert_eq!(render(&p, true, Http2::Off), None, "no address means no file, not an empty server");
     }
 
     #[test]
@@ -519,6 +513,53 @@ mod tests {
         assert_eq!(specs(&p.https), ["10.0.0.5:443", "[::]:443"]);
     }
 
+    /// Sites that serve HTTP/2, in both spellings, are the same addresses: the
+    /// parameter is read and ignored, whatever its position among the others.
+    #[test]
+    fn http2_listens_are_parsed_like_any_other() {
+        for (v4, v6) in [
+            ("listen 192.168.250.15:443 ssl http2;", "listen [::]:443 ssl http2;"),
+            ("listen 192.168.250.15:443 http2 ssl;", "listen [::]:443 ssl http2 ipv6only=on; # managed by Certbot"),
+            ("listen 192.168.250.15:443 ssl;\n    http2 on;", "listen [::]:443 ssl;"),
+        ] {
+            let conf = format!("server {{\n    {v4}\n    {v6}\n    server_name app.example;\n}}\n");
+            let p = plan_of(&conf);
+            assert_eq!(specs(&p.https), ["192.168.250.15:443", "[::]:443"], "{conf}");
+            assert!(p.http.is_empty());
+        }
+        // `default_server` after `http2` still takes the address.
+        let own = "server {\n    listen 192.168.250.15:443 ssl http2 default_server;\n    server_name own.example;\n}\n";
+        assert!(plan_of(own).https.is_empty());
+        let listen = &parse_servers(own)[0].listens[0];
+        assert!(listen.ssl && listen.default_server && !listen.quic);
+    }
+
+    #[test]
+    fn the_tls_catch_all_follows_the_http2_form_once() {
+        let p = plan_of(SITE);
+        let param = render(&p, true, Http2::ListenParam).unwrap();
+        assert!(param.contains("    listen 192.168.250.15:443 ssl http2 default_server;\n"), "{param}");
+        assert!(param.contains("    listen [::]:443 ssl http2 default_server;\n"), "{param}");
+        assert!(param.contains("    listen 192.168.250.15:80 default_server;\n"), "{param}");
+        assert_eq!(param.matches("http2").count(), 2, "never on :80: {param}");
+
+        let directive = render(&p, true, Http2::Directive).unwrap();
+        assert!(!directive.contains("ssl http2"), "{directive}");
+        assert_eq!(directive.matches("    http2 on;\n").count(), 1, "{directive}");
+        let tls = &directive[directive.find("ssl default_server").unwrap()..];
+        assert!(tls.contains("http2 on;"), "in the TLS block: {directive}");
+
+        assert!(!render(&p, true, Http2::Off).unwrap().contains("http2"));
+        // Without ssl_reject_handshake there is no TLS block to carry it.
+        assert!(!render(&p, false, Http2::Directive).unwrap().contains("http2"));
+        // The file the agent writes parses back to the same addresses, and the
+        // retrofit has nothing to add to it.
+        for (mode, out) in [(Http2::ListenParam, &param), (Http2::Directive, &directive)] {
+            assert!(plan_of(out).https.is_empty(), "its own addresses are default_server");
+            assert_eq!(crate::services::http2::apply(out, mode), None, "{mode:?}");
+        }
+    }
+
     #[test]
     fn braces_and_semicolons_inside_strings_do_not_derail_the_parser() {
         let p = plan_of(
@@ -560,7 +601,7 @@ mod tests {
         for v in ["nginx version: nginx/1.19.4", "nginx version: nginx/1.24.0 (Ubuntu)", "nginx version: nginx/1.26.3"] {
             assert!(supports_reject_handshake(v), "{v}");
         }
-        let out = render(&plan_of(SITE), false).unwrap();
+        let out = render(&plan_of(SITE), false, Http2::Off).unwrap();
         assert!(!out.contains("ssl_reject_handshake"));
         assert!(!out.contains(":443"));
         assert!(out.contains("listen [::]:80 default_server;"));
@@ -568,6 +609,6 @@ mod tests {
 
     #[test]
     fn rendering_is_stable_so_an_unchanged_set_writes_nothing() {
-        assert_eq!(render(&plan_of(SITE), true), render(&plan_of(SITE), true));
+        assert_eq!(render(&plan_of(SITE), true, Http2::Off), render(&plan_of(SITE), true, Http2::Off));
     }
 }

@@ -449,7 +449,7 @@ mod tests {
         }))
         .unwrap();
         let includes = crate::services::site_access::SiteIncludes::default();
-        let out = crate::services::nginx::render_site_config_including(&t, "x.tld", &c, None, includes).unwrap();
+        let out = crate::services::nginx::render_site_config_including(&t, "x.tld", &c, None, includes, crate::services::http2::Http2::Off).unwrap();
         let r = recover_from_vhost(&out, "x.tld");
         assert_eq!(r.aliases, v(&["www.x.tld"]));
         assert_eq!(r.canonical_host.as_deref(), Some("www"));
@@ -462,7 +462,7 @@ mod tests {
         c.php_no_exec_dirs = None;
         c.force_ssl = None;
         c.hsts = None;
-        let out = crate::services::nginx::render_site_config_including(&t, "x.tld", &c, None, includes).unwrap();
+        let out = crate::services::nginx::render_site_config_including(&t, "x.tld", &c, None, includes, crate::services::http2::Http2::Off).unwrap();
         assert_eq!(recover_from_vhost(&out, "x.tld"), Recovered::default());
     }
 }

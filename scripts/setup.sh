@@ -2315,10 +2315,10 @@ normalize_panel_listen() {
     # No default route: every vhost falls back to wildcard, so they already agree.
     [ -n "$bind_ip" ] || return 0
 
-    sed -i -E "s|^([[:space:]]*)listen 443 ssl;|\1listen ${bind_ip}:443 ssl;|" "$conf"
+    sed -i -E "s|^([[:space:]]*)listen 443 ssl( http2)?;|\1listen ${bind_ip}:443 ssl\2;|" "$conf"
     # Site vhosts declare a plain `[::]:443 ssl`; nginx rejects mixing
     # ipv6only=on with it on the same socket.
-    sed -i -E 's|^([[:space:]]*)listen \[::\]:443 ssl ipv6only=on;|\1listen [::]:443 ssl;|' "$conf"
+    sed -i -E 's|^([[:space:]]*)listen \[::\]:443 ssl( http2)? ipv6only=on;|\1listen [::]:443 ssl\2;|' "$conf"
 
     if ! nginx -t > /dev/null 2>&1; then
         warn "nginx config test failed after adjusting the panel listen directives"

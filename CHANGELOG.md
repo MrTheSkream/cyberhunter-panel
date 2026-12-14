@@ -6,6 +6,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Changed: sites are served over HTTP/2
+
+Every HTTPS vhost the panel generated had `listen <ip>:443 ssl;` and nothing else, so each site
+was served over HTTP/1.1 even on an nginx built with HTTP/2 (Ubuntu 24.04's 1.24.0 is), which
+Google PageSpeed flags. The agent now asks `nginx -V` once at start and writes the form that
+nginx expects:
+
+- **nginx < 1.25.1:** `listen <ip>:443 ssl http2;` (and `listen [::]:443 ssl http2;`);
+- **nginx ≥ 1.25.1:** `http2 on;` in the server block, since the listen parameter is deprecated
+  there (`nginx -t` warns);
+- **no `http_v2_module`** (or nginx cannot be asked): nothing, as before.
+
+Site vhosts (static, PHP, reverse proxy, Node/Python, Git Deploy and Docker app vhosts all come from
+the same template) and the TLS catch-all of the default vhost follow it. Plain `:80` listens,
+`quic` listens and `stream {}` servers are not touched.
+
+**Existing servers switch at the update:** at every start the agent brings the vhosts already on
+disk to that form — site vhosts, the stub of a disabled site and its parked body, and the panel's
+own vhost (written by certbot) — keeping `default_server`, `ipv6only=on` and `# managed by Certbot`
+comments. Like the other startup retrofits it does nothing when `nginx -t` already fails, then runs
+`nginx -t` after the edit: pass, one reload; fail, every file restored. After an nginx upgrade past
+1.25.1, the next agent start converts `ssl http2` listens to `http2 on;`. An operator's own
+`http2 off;` is respected. HTTP/3 is unchanged.
+
 ### Changed: default escalation re-pages critical alerts only
 
 Without an escalation policy, an unacknowledged alert was re-sent every 30 minutes whatever its
