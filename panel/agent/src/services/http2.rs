@@ -287,7 +287,7 @@ pub fn apply(body: &str, mode: Http2) -> Option<String> {
 /// panel's own vhost, whose TLS listens certbot and `setup.sh` write. The
 /// catch-all is skipped: it lives in `sites_dir()` on the RHEL family and
 /// `default_vhost::sync` renders it itself.
-fn candidates_in(dir: &std::path::Path, suffix: &str) -> Vec<std::path::PathBuf> {
+fn candidates_in(dir: &std::path::Path, stem_of: fn(&str) -> Option<&str>) -> Vec<std::path::PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
     let mut out = Vec::new();
     for entry in entries.flatten() {
@@ -297,7 +297,7 @@ fn candidates_in(dir: &std::path::Path, suffix: &str) -> Vec<std::path::PathBuf>
             continue;
         }
         let name = entry.file_name().to_string_lossy().to_string();
-        let Some(stem) = name.strip_suffix(suffix) else { continue };
+        let Some(stem) = stem_of(&name) else { continue };
         if name == crate::services::default_vhost::DEFAULT_VHOST_FILE {
             continue;
         }
@@ -307,6 +307,10 @@ fn candidates_in(dir: &std::path::Path, suffix: &str) -> Vec<std::path::PathBuf>
     }
     out.sort();
     out
+}
+
+fn live_vhost_stem(name: &str) -> Option<&str> {
+    name.strip_suffix(".conf")
 }
 
 fn write_atomic(path: &std::path::Path, body: &str) -> bool {
@@ -337,7 +341,7 @@ pub async fn reconcile() {
         return;
     }
     let sites_dir = nginx::sites_dir();
-    let live: Vec<(std::path::PathBuf, String, String)> = candidates_in(std::path::Path::new(sites_dir), ".conf")
+    let live: Vec<(std::path::PathBuf, String, String)> = candidates_in(std::path::Path::new(sites_dir), live_vhost_stem)
         .into_iter()
         .filter_map(|p| {
             let body = std::fs::read_to_string(&p).ok()?;
@@ -399,10 +403,10 @@ pub async fn reconcile() {
         }
     }
 
-    // Parked bodies: on Debian `sites-available/*.conf.disabled`; on the RHEL
-    // family the same `conf.d`, distinguished by the suffix.
+    // Parked bodies: on Debian in `sites-available`; on the RHEL family the
+    // same `conf.d`, distinguished by the suffix.
     let parked_dir = nginx::parked_dir();
-    for path in candidates_in(std::path::Path::new(parked_dir), ".conf.disabled") {
+    for path in candidates_in(std::path::Path::new(parked_dir), nginx::parked_vhost_domain) {
         let Ok(body) = std::fs::read_to_string(&path) else { continue };
         if let Some(patched) = apply(&body, mode) {
             if !write_atomic(&path, &patched) {
@@ -560,18 +564,20 @@ mod tests {
         let dir = std::env::temp_dir().join("dockpanel-http2-candidates");
         std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).unwrap();
-        for f in ["a.example.conf", "dockpanel-panel.conf", "dockpanel-default-vhost.conf", "notes.txt", "b.example.conf.disabled"] {
+        let (_, parked) = crate::services::nginx::vhost_paths_for("b.example", true);
+        let parked = std::path::Path::new(&parked).file_name().unwrap().to_string_lossy().to_string();
+        for f in ["a.example.conf", "dockpanel-panel.conf", "dockpanel-default-vhost.conf", "notes.txt", parked.as_str()] {
             std::fs::write(dir.join(f), "x").unwrap();
         }
-        let names = |s: &str| -> Vec<String> {
+        let names = |s: fn(&str) -> Option<&str>| -> Vec<String> {
             candidates_in(&dir, s).iter().map(|p| p.file_name().unwrap().to_string_lossy().to_string()).collect()
         };
-        assert_eq!(names(".conf"), ["a.example.conf", "dockpanel-panel.conf"]);
-        assert_eq!(names(".conf.disabled"), ["b.example.conf.disabled"]);
+        assert_eq!(names(live_vhost_stem), ["a.example.conf", "dockpanel-panel.conf"]);
+        assert_eq!(names(crate::services::nginx::parked_vhost_domain), [parked.clone()]);
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(dir.join("a.example.conf"), dir.join("c.example.conf")).unwrap();
-            assert!(!names(".conf").contains(&"c.example.conf".to_string()), "a symlink is not ours");
+            assert!(!names(live_vhost_stem).contains(&"c.example.conf".to_string()), "a symlink is not ours");
         }
         std::fs::remove_dir_all(&dir).ok();
     }

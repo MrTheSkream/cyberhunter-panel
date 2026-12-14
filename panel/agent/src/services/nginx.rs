@@ -285,6 +285,13 @@ pub fn vhost_paths_for(domain: &str, uses_sites_enabled: bool) -> (String, Strin
     }
 }
 
+/// The domain a parked vhost's file name belongs to (`<domain>.conf.disabled`),
+/// for the scanners that walk [`parked_dir`]. The suffix is spelled here and in
+/// [`vhost_paths_for`] only.
+pub fn parked_vhost_domain(file_name: &str) -> Option<&str> {
+    file_name.strip_suffix(".conf.disabled")
+}
+
 /// The in-service path and the parked path for a domain, in that order.
 ///
 /// One spelling, because three call sites building these names by hand is how
