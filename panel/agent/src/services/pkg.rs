@@ -117,6 +117,9 @@ fn rpm_name(debian: &str) -> &str {
         "pdns-backend-pgsql" => "pdns-backend-postgresql",
         "pdns-backend-sqlite3" => "pdns-backend-sqlite",
         "redis-server" => "redis",
+        // Cyrus SASL PLAIN/LOGIN client mechanisms, needed by Postfix to
+        // authenticate to an SMTP relay. Not verified on a Rocky box yet.
+        "libsasl2-modules" => "cyrus-sasl-plain",
         // Debian splits Dovecot per protocol; the RHEL family ships one package.
         "dovecot-imapd" | "dovecot-pop3d" | "dovecot-lmtpd" => "dovecot",
         // Debian's periodic-upgrade package; dnf's equivalent timer service.

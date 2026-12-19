@@ -31,6 +31,7 @@ pub mod git_db_link;
 pub mod image_scanner;
 pub mod logs;
 pub mod mail_tls;
+pub mod mail_relay;
 pub mod mail_transports;
 pub mod sbom_scanner;
 pub mod migration;

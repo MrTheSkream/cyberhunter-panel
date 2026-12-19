@@ -6,6 +6,41 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Changed: SMTP relay scoped to its own transport, with an optional Microsoft-only mode
+
+The SMTP relay (smarthost) could be used to get around a blocklisted IP (Microsoft `S3150`), but its
+implementation damaged the rest of the Postfix configuration:
+
+- **configure and remove deleted every `smtp_tls_*` and `smtp_sasl_*` line of `main.cf`**, the
+  admin's own included (`smtp_tls_CApath`, `smtp_tls_security_level=may`, the TLS session cache).
+  After a remove, outbound TLS silently fell back to none; after a configure,
+  `smtp_tls_security_level = encrypt` applied to every destination;
+- `sasl_passwd` was written world-readable and only then `chmod`ed; a failing `postmap`, `postfix
+  check` or reload was ignored;
+- with per-domain sending IPs, the domains routed to a `dp-ip-*` transport reached the relay
+  without SASL credentials and were refused.
+
+The relay now lives in its own `dp-relay` transport (managed `master.cf` block, SASL credentials and
+mandatory TLS as `-o` options) and global settings are no longer touched. Credentials are in
+`/etc/postfix/dockpanel-relay/` (0700), `sasl_passwd` and its `.db` 0600 from the first byte. Every
+step is checked (`postmap`, `postconf`, `postfix check`, reload) and any failure restores the previous
+files. Two scopes:
+
+- **All outbound mail:** `sender_dependent_default_transport_maps = static:dp-relay:[host]:port`, which
+  also covers domains with their own sending IP (the per-IP map stays maintained and is used again
+  when the relay is removed). Local and hosted mailboxes are delivered locally as before.
+- **Microsoft recipients only:** a `transport_maps` table of the Outlook.com consumer domains
+  (`hotmail.*`, `outlook.*`, `live.*`, `msn.com`, `windowslive.com`, `passport.com`, common ccTLD
+  variants); everything else is delivered directly, from the per-domain IP. Microsoft 365 business
+  domains are not covered by this mode.
+
+The Mail page has provider presets (SMTP2GO, Brevo, Mailjet, SendGrid, Amazon SES), the scope
+selector, an Edit button, and a reminder that the provider must verify each sender domain and that
+its SPF include, DKIM and return-path records must be published. The relay transport follows the
+outbound rate limit like the per-IP transports. A relay configured by an earlier version is reported
+as such and migrated when saved again; the `smtp_tls_*` lines it already deleted cannot be recovered
+(`smtp_tls_security_level = may` is restored if none is left).
+
 ### Changed: sites are served over HTTP/2
 
 Every HTTPS vhost the panel generated had `listen <ip>:443 ssl;` and nothing else, so each site

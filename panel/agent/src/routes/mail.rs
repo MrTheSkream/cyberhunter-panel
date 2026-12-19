@@ -1925,7 +1925,14 @@ async fn apply_ip_transports(
         snap.restore().await;
         return fail(e, &skipped);
     }
-    let mut postconf_args = vec![format!("sender_dependent_default_transport_maps=hash:{}", mt::SENDER_TRANSPORT_MAP)];
+    // With an SMTP relay in scope `all`, the relay owns this parameter (a
+    // `static:` table that shadows the per-IP map): the map is kept up to date
+    // here, and referenced again once the relay is removed or narrowed. One
+    // function decides for both writers - see `services::mail_relay`.
+    let relay = crate::services::mail_relay::parse_main_block(&snap.main);
+    let sender_transports = crate::services::mail_relay::sender_default_transport_value(relay.as_ref(), Some(mt::SENDER_TRANSPORT_MAP))
+        .unwrap_or_else(|| format!("hash:{}", mt::SENDER_TRANSPORT_MAP));
+    let mut postconf_args = vec![format!("sender_dependent_default_transport_maps={sender_transports}")];
     if let Some(h) = primary_helo {
         postconf_args.push(format!("smtp_helo_name={h}"));
     }
@@ -2682,6 +2689,14 @@ async fn webmail_remove() -> Result<Json<serde_json::Value>, ApiErr> {
 }
 
 // ── SMTP Relay ──────────────────────────────────────────────────────────
+//
+// Routing, files and the reason for each Postfix mechanism are documented in
+// `services/mail_relay.rs`. Here: the IO, in an order that never lets Postfix
+// reference something it cannot use, with a snapshot restored on any failure.
+
+fn default_relay_scope() -> String {
+    "all".to_string()
+}
 
 #[derive(Deserialize)]
 struct RelayConfig {
@@ -2689,76 +2704,340 @@ struct RelayConfig {
     port: u16,
     username: String,
     password: String,
+    /// `all` (default, what the first implementation did) or `microsoft`.
+    #[serde(default = "default_relay_scope")]
+    scope: String,
 }
 
-/// POST /mail/relay/configure - Set up SMTP relay (smarthost).
-async fn relay_configure(Json(body): Json<RelayConfig>) -> Result<Json<serde_json::Value>, ApiErr> {
-    if body.host.is_empty() { return Err(err(StatusCode::BAD_REQUEST, "Relay host required")); }
+/// Write `content` to `path` mode 0600 from the first byte (staged file
+/// created with that mode, then renamed), inside the root-only relay
+/// directory. For files holding a credential.
+async fn write_secret_file(path: &str, content: &str) -> Result<(), String> {
+    use crate::services::mail_relay as mr;
+    let path = path.to_string();
+    let content = content.to_string();
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+        if !Path::new(mr::RELAY_DIR).exists() {
+            std::fs::DirBuilder::new().mode(0o700).create(mr::RELAY_DIR)?;
+        }
+        std::fs::set_permissions(mr::RELAY_DIR, std::fs::Permissions::from_mode(0o700))?;
+        let tmp = format!("{path}.tmp");
+        let _ = std::fs::remove_file(&tmp);
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, &path)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
 
-    if body.host.contains('\n') || body.host.contains('\r') || body.host.contains('\0')
-        || body.username.contains('\n') || body.username.contains('\0')
-        || body.password.contains('\n') || body.password.contains('\0') {
-        return Err(err(StatusCode::BAD_REQUEST, "Invalid characters in relay config"));
+/// `postmap` a relay table; failure is an error. The `.db` is forced to 0600
+/// (postmap derives its mode from the source, this only makes it explicit).
+async fn postmap_secret(path: &str) -> Result<(), String> {
+    let out = safe_command("postmap").arg(path).output().await
+        .map_err(|e| format!("postmap could not run: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("postmap {path} failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    use std::os::unix::fs::PermissionsExt;
+    tokio::fs::set_permissions(format!("{path}.db"), std::fs::Permissions::from_mode(0o600)).await
+        .map_err(|e| format!("cannot restrict {path}.db: {e}"))
+}
+
+async fn remove_table(path: &str) {
+    let _ = tokio::fs::remove_file(path).await;
+    let _ = tokio::fs::remove_file(format!("{path}.db")).await;
+}
+
+/// `systemctl reload postfix`, judged on its exit status.
+async fn reload_postfix() -> Result<(), String> {
+    let out = safe_command("systemctl").args(["reload", "postfix"]).output().await
+        .map_err(|e| format!("systemctl reload postfix could not run: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!("postfix reload failed: {}", String::from_utf8_lossy(&out.stderr).trim()))
+    }
+}
+
+/// `postfix check` then reload.
+async fn check_and_reload() -> Result<(), String> {
+    postfix_check().await.map_err(|e| format!("postfix check failed: {e}"))?;
+    reload_postfix().await
+}
+
+/// Apply `postconf` edits; any failure is an error.
+async fn apply_param_changes(changes: &[crate::services::mail_relay::ParamChange]) -> Result<(), String> {
+    use crate::services::mail_relay::ParamChange;
+    for c in changes {
+        let out = match c {
+            ParamChange::Set(k, v) => safe_command("postconf").args(["-e", &format!("{k}={v}")]).output().await,
+            ParamChange::Unset(k) => safe_command("postconf").args(["-X", k]).output().await,
+        }
+        .map_err(|e| format!("postconf could not run: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("postconf failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        }
+    }
+    Ok(())
+}
+
+/// The `postconf` edits that bring the current main.cf in line with `relay`.
+async fn relay_param_changes(
+    relay: Option<&crate::services::mail_relay::Relay>,
+) -> Result<Vec<crate::services::mail_relay::ParamChange>, String> {
+    use crate::services::{mail_relay as mr, mail_transports as mt};
+    let sender_map = Path::new(mt::SENDER_TRANSPORT_MAP).exists().then_some(mt::SENDER_TRANSPORT_MAP);
+    let transport_maps = postconf_value("transport_maps").await?;
+    let sender_dependent = postconf_value("sender_dependent_default_transport_maps").await?;
+    Ok(mr::param_changes(relay, transport_maps.as_deref(), sender_dependent.as_deref(), sender_map))
+}
+
+/// A parameter's value as Postfix reads it (`postconf -h`), so a value an
+/// admin continued over several lines is read whole before it is rewritten.
+/// `None` when empty (both parameters default to empty).
+async fn postconf_value(name: &str) -> Result<Option<String>, String> {
+    let out = safe_command("postconf").args(["-h", name]).output().await
+        .map_err(|e| format!("postconf could not run: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("postconf -h {name} failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    Ok((!v.is_empty()).then_some(v))
+}
+
+/// After the legacy block is stripped: it replaced the admin's
+/// `smtp_tls_security_level`; with none left, Postfix would fall back to
+/// plaintext. Restore the distribution default (opportunistic TLS).
+async fn legacy_tls_fix() -> Vec<crate::services::mail_relay::ParamChange> {
+    use crate::services::{mail_relay::ParamChange, mail_transports as mt};
+    let main = tokio::fs::read_to_string(POSTFIX_MAIN_CF).await.unwrap_or_default();
+    if mt::main_cf_value(&main, "smtp_tls_security_level").is_none() {
+        vec![ParamChange::Set("smtp_tls_security_level", "may".into())]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Everything the relay routes may change, restorable on any failure. Holds
+/// the credential file in memory: never log it.
+struct RelaySnapshot {
+    main: String,
+    master: String,
+    sasl: Option<String>,
+    rcpt: Option<String>,
+}
+
+impl RelaySnapshot {
+    async fn take() -> Result<Self, String> {
+        use crate::services::mail_relay as mr;
+        Ok(Self {
+            main: tokio::fs::read_to_string(POSTFIX_MAIN_CF).await.map_err(|e| format!("cannot read main.cf: {e}"))?,
+            master: tokio::fs::read_to_string(POSTFIX_MASTER_CF).await.map_err(|e| format!("cannot read master.cf: {e}"))?,
+            sasl: tokio::fs::read_to_string(mr::SASL_PASSWD).await.ok(),
+            rcpt: tokio::fs::read_to_string(mr::RCPT_TRANSPORT_MAP).await.ok(),
+        })
     }
 
-    // Write SASL password file
-    let sasl_content = format!("[{}]:{} {}:{}\n", body.host, body.port, body.username, body.password);
-    write_file_atomic("/etc/postfix/sasl_passwd", &sasl_content).await
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Failed to write sasl_passwd: {e}")))?;
-
-    // Set permissions
-    let _ = safe_command("chmod").args(["600", "/etc/postfix/sasl_passwd"]).output().await;
-    let _ = safe_command("postmap").arg("/etc/postfix/sasl_passwd").output().await;
-
-    // Update Postfix main.cf
-    let main_cf = tokio::fs::read_to_string("/etc/postfix/main.cf").await.unwrap_or_default();
-
-    // Remove existing relay config lines
-    let cleaned: String = main_cf.lines()
-        .filter(|l| !l.starts_with("relayhost") && !l.starts_with("smtp_sasl_") && !l.starts_with("smtp_tls_") && !l.contains("# DockPanel relay"))
-        .collect::<Vec<_>>().join("\n");
-
-    let relay_config = format!(
-        "\n# DockPanel relay configuration\nrelayhost = [{}]:{}\nsmtp_sasl_auth_enable = yes\nsmtp_sasl_password_maps = hash:/etc/postfix/sasl_passwd\nsmtp_sasl_security_options = noanonymous\nsmtp_tls_security_level = encrypt\nsmtp_tls_CAfile = /etc/ssl/certs/ca-certificates.crt\n",
-        body.host, body.port
-    );
-
-    write_file_atomic("/etc/postfix/main.cf", &format!("{cleaned}{relay_config}")).await
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Config write failed: {e}")))?;
-
-    let _ = safe_command("systemctl").args(["reload", "postfix"]).output().await;
-
-    tracing::info!("SMTP relay configured: [{}]:{}", body.host, body.port);
-    Ok(ok("SMTP relay configured"))
+    async fn restore(&self) {
+        use crate::services::mail_relay as mr;
+        let _ = write_file_atomic(POSTFIX_MASTER_CF, &self.master).await;
+        let _ = write_file_atomic(POSTFIX_MAIN_CF, &self.main).await;
+        for (path, content) in [(mr::SASL_PASSWD, &self.sasl), (mr::RCPT_TRANSPORT_MAP, &self.rcpt)] {
+            match content {
+                Some(c) => {
+                    if write_secret_file(path, c).await.is_ok() {
+                        let _ = postmap_secret(path).await;
+                    }
+                }
+                None => remove_table(path).await,
+            }
+        }
+        if let Err(e) = reload_postfix().await {
+            tracing::error!("SMTP relay: reload after restoring the previous configuration failed: {e}");
+        }
+    }
 }
 
-/// GET /mail/relay/status - Check current relay configuration.
+/// Make sure Postfix has a SASL client mechanism (PLAIN/LOGIN) to log in
+/// to the relay with - without it every relayed message is deferred with
+/// "no mechanism available".
+async fn ensure_sasl_client_mechanisms() -> Result<(), String> {
+    use crate::services::pkg;
+    if pkg::is_installed("libsasl2-modules").await {
+        return Ok(());
+    }
+    pkg::install(&["libsasl2-modules"]).await
+        .map_err(|e| format!("cannot install the SASL client mechanisms (libsasl2-modules / cyrus-sasl-plain): {e}"))
+}
+
+/// POST /mail/relay/configure - route outbound mail through an SMTP relay.
+///
+/// 1. credentials and recipient map written (0600, postmapped), `dp-relay`
+///    declared in master.cf, records in main.cf; check + reload;
+/// 2. only then the routing parameters (`postconf`); check + reload;
+/// 3. tables no longer used are deleted.
+///
+/// Any failure restores the snapshot and reloads.
+async fn relay_configure(Json(body): Json<RelayConfig>) -> Result<Json<serde_json::Value>, ApiErr> {
+    use crate::services::{mail_relay as mr, mail_transports as mt};
+
+    let scope = mr::Scope::parse(&body.scope)
+        .ok_or_else(|| err(StatusCode::BAD_REQUEST, "Relay scope must be 'all' or 'microsoft'"))?;
+    let relay = mr::Relay { host: body.host.trim().to_ascii_lowercase(), port: body.port, scope };
+    mr::validate(&relay, &body.username, &body.password).map_err(|e| err(StatusCode::BAD_REQUEST, &e))?;
+    if !Path::new(POSTFIX_MAIN_CF).exists() || !Path::new(POSTFIX_MASTER_CF).exists() {
+        return Err(err(StatusCode::CONFLICT, "Postfix is not installed"));
+    }
+    ensure_sasl_client_mechanisms().await.map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+
+    let snap = RelaySnapshot::take().await.map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+    let legacy = mr::strip_legacy(&snap.main);
+    let had_legacy = legacy.is_some();
+
+    let staged = async {
+        // 1. Declare, with credentials in place, nothing referencing it yet.
+        write_secret_file(mr::SASL_PASSWD, &mr::render_sasl_passwd(&relay, &body.username, &body.password)).await
+            .map_err(|e| format!("cannot write the relay credentials: {e}"))?;
+        postmap_secret(mr::SASL_PASSWD).await?;
+        if scope == mr::Scope::Microsoft {
+            write_secret_file(mr::RCPT_TRANSPORT_MAP, &mr::render_rcpt_transport(&relay)).await
+                .map_err(|e| format!("cannot write the relay transport map: {e}"))?;
+            postmap_secret(mr::RCPT_TRANSPORT_MAP).await?;
+        }
+        let master = mt::replace_block(&snap.master, mr::MASTER_BEGIN, mr::MASTER_END, &mr::render_master_block());
+        let main = legacy.clone().unwrap_or_else(|| snap.main.clone());
+        let main = mt::replace_block(&main, mr::MAIN_BEGIN, mr::MAIN_END, &mr::render_main_block(&relay));
+        let main = mt::main_cf_with_limits(&main, &master);
+        write_postfix_cf(&master, &main).await?;
+        check_and_reload().await?;
+
+        // 2. Reference it.
+        let mut changes = relay_param_changes(Some(&relay)).await?;
+        if had_legacy {
+            changes.extend(legacy_tls_fix().await);
+        }
+        apply_param_changes(&changes).await?;
+        check_and_reload().await
+    };
+    if let Err(e) = staged.await {
+        snap.restore().await;
+        tracing::error!("SMTP relay configuration failed, previous configuration restored: {e}");
+        return Err(err(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e} (previous configuration restored)")));
+    }
+
+    // 3. Tables nothing references any more.
+    if scope == mr::Scope::All {
+        remove_table(mr::RCPT_TRANSPORT_MAP).await;
+    }
+    if had_legacy {
+        remove_table("/etc/postfix/sasl_passwd").await;
+    }
+
+    tracing::info!("SMTP relay configured: {} (scope {})", relay.nexthop(), scope.as_str());
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "message": "SMTP relay configured",
+        "migrated_legacy": had_legacy,
+    })))
+}
+
+/// GET /mail/relay/status - the relay configuration, never the password.
 async fn relay_status() -> Json<serde_json::Value> {
-    let main_cf = tokio::fs::read_to_string("/etc/postfix/main.cf").await.unwrap_or_default();
-    let relayhost = main_cf.lines()
-        .find(|l| l.starts_with("relayhost"))
-        .map(|l| l.split('=').nth(1).unwrap_or("").trim().to_string());
-
-    Json(serde_json::json!({
-        "configured": relayhost.is_some() && !relayhost.as_ref().unwrap().is_empty(),
-        "relayhost": relayhost.unwrap_or_default(),
-    }))
+    use crate::services::mail_relay as mr;
+    let main_cf = tokio::fs::read_to_string(POSTFIX_MAIN_CF).await.unwrap_or_default();
+    if let Some(r) = mr::parse_main_block(&main_cf) {
+        let master_cf = tokio::fs::read_to_string(POSTFIX_MASTER_CF).await.unwrap_or_default();
+        let username = tokio::fs::read_to_string(mr::SASL_PASSWD).await.ok().and_then(|s| mr::sasl_username(&s));
+        return Json(serde_json::json!({
+            "configured": true,
+            "host": r.host,
+            "port": r.port,
+            "scope": r.scope.as_str(),
+            "username": username,
+            "relayhost": r.nexthop(),
+            "transport_declared": mr::transport_declared(&master_cf),
+            "legacy": false,
+        }));
+    }
+    if let Some(nexthop) = mr::legacy_relayhost(&main_cf) {
+        // First implementation (global relayhost + SASL): reported so the
+        // page can offer to reconfigure, which migrates it.
+        let (host, port) = nexthop
+            .trim_start_matches('[')
+            .rsplit_once("]:")
+            .map(|(h, p)| (h.to_string(), p.parse::<u16>().ok()))
+            .unwrap_or((nexthop.trim_matches(|c| c == '[' || c == ']').to_string(), None));
+        return Json(serde_json::json!({
+            "configured": true,
+            "host": host,
+            "port": port,
+            "scope": "all",
+            "username": null,
+            "relayhost": nexthop,
+            "legacy": true,
+        }));
+    }
+    Json(serde_json::json!({ "configured": false, "relayhost": "", "legacy": false }))
 }
 
-/// POST /mail/relay/remove - Remove SMTP relay configuration.
+/// POST /mail/relay/remove - back to direct delivery.
+///
+/// Reverse order of configure: unreference (`postconf`) and drop the records,
+/// check + reload; then undeclare `dp-relay`, check + reload; then delete the
+/// credentials. The admin's own main.cf/master.cf lines are never touched.
 async fn relay_remove() -> Result<Json<serde_json::Value>, ApiErr> {
-    let main_cf = tokio::fs::read_to_string("/etc/postfix/main.cf").await.unwrap_or_default();
-    let cleaned: String = main_cf.lines()
-        .filter(|l| !l.starts_with("relayhost") && !l.starts_with("smtp_sasl_") && !l.starts_with("smtp_tls_") && !l.contains("# DockPanel relay"))
-        .collect::<Vec<_>>().join("\n");
+    use crate::services::{mail_relay as mr, mail_transports as mt};
 
-    write_file_atomic("/etc/postfix/main.cf", &cleaned).await
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Config write failed: {e}")))?;
+    if !Path::new(POSTFIX_MAIN_CF).exists() || !Path::new(POSTFIX_MASTER_CF).exists() {
+        return Ok(ok("No SMTP relay configured"));
+    }
+    let snap = RelaySnapshot::take().await.map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+    let legacy = mr::strip_legacy(&snap.main);
+    let had_legacy = legacy.is_some();
+    let record = mr::parse_main_block(&snap.main);
+    if record.is_none() && !had_legacy && !mr::transport_declared(&snap.master) && snap.sasl.is_none() {
+        return Ok(ok("No SMTP relay configured"));
+    }
 
-    let _ = tokio::fs::remove_file("/etc/postfix/sasl_passwd").await;
-    let _ = tokio::fs::remove_file("/etc/postfix/sasl_passwd.db").await;
-    let _ = safe_command("systemctl").args(["reload", "postfix"]).output().await;
+    let staged = async {
+        // 1. Unreference, drop the records (and the legacy block).
+        let main = legacy.clone().unwrap_or_else(|| snap.main.clone());
+        let main = mt::replace_block(&main, mr::MAIN_BEGIN, mr::MAIN_END, "");
+        write_postfix_cf(&snap.master, &main).await?;
+        let mut changes = relay_param_changes(None).await?;
+        if had_legacy {
+            changes.extend(legacy_tls_fix().await);
+        }
+        apply_param_changes(&changes).await?;
+        check_and_reload().await?;
 
+        // 2. Undeclare the transport (and its rate-limit copy).
+        let master = mt::replace_block(&snap.master, mr::MASTER_BEGIN, mr::MASTER_END, "");
+        let main_now = tokio::fs::read_to_string(POSTFIX_MAIN_CF).await.map_err(|e| format!("cannot read main.cf: {e}"))?;
+        let main = mt::main_cf_with_limits(&main_now, &master);
+        write_postfix_cf(&master, &main).await?;
+        check_and_reload().await
+    };
+    if let Err(e) = staged.await {
+        snap.restore().await;
+        tracing::error!("SMTP relay removal failed, previous configuration restored: {e}");
+        return Err(err(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e} (previous configuration restored)")));
+    }
+
+    // 3. Credentials and map.
+    remove_table(mr::SASL_PASSWD).await;
+    remove_table(mr::RCPT_TRANSPORT_MAP).await;
+    let _ = tokio::fs::remove_dir(mr::RELAY_DIR).await;
+    if had_legacy {
+        remove_table("/etc/postfix/sasl_passwd").await;
+    }
+
+    tracing::info!("SMTP relay removed");
     Ok(ok("SMTP relay removed"))
 }
 
