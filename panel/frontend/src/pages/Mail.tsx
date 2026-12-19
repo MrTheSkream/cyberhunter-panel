@@ -300,6 +300,64 @@ interface TlsStatus {
   outbound_enforced: boolean;
 }
 
+type RelayScope = "all" | "microsoft";
+
+// GET /mail/relay/status. Never carries the password.
+type RelayStatus =
+  | { configured: false; relayhost: string; legacy: boolean }
+  | {
+      configured: true;
+      host: string;
+      port: number | null;
+      scope: RelayScope;
+      username: string | null;
+      relayhost: string;
+      legacy: boolean;
+      transport_declared?: boolean;
+    };
+
+const RELAY_SCOPE_LABEL: Record<RelayScope, string> = {
+  all: "All outbound mail",
+  microsoft: "Microsoft recipients only",
+};
+
+type RelayPresetId = "custom" | "smtp2go" | "brevo" | "mailjet" | "sendgrid" | "ses";
+
+interface RelayPreset {
+  label: string;
+  host: string;
+  port: number;
+  username?: string;
+  hint?: string;
+  spf: string | null;
+}
+
+const RELAY_PRESETS: Record<RelayPresetId, RelayPreset> = {
+  custom: { label: "Custom", host: "", port: 587, spf: null },
+  smtp2go: { label: "SMTP2GO", host: "mail.smtp2go.com", port: 2525, hint: "Ports 2525, 587, 8025 or 25 (STARTTLS).", spf: "include:spf.smtp2go.com" },
+  brevo: { label: "Brevo", host: "smtp-relay.brevo.com", port: 587, hint: "Port 587 (STARTTLS); 2525 also works.", spf: "include:spf.brevo.com" },
+  mailjet: { label: "Mailjet", host: "in-v3.mailjet.com", port: 587, hint: "Port 587 (STARTTLS); 25 and 2525 also work.", spf: "include:spf.mailjet.com" },
+  sendgrid: { label: "SendGrid", host: "smtp.sendgrid.net", port: 587, username: "apikey", hint: "Username is the literal word \"apikey\"; the password is your API key. Ports 587, 25 or 2525 (STARTTLS).", spf: "include:sendgrid.net" },
+  ses: { label: "Amazon SES", host: "email-smtp.eu-west-1.amazonaws.com", port: 587, hint: "Replace the region in the host with your SES region. Ports 587, 25 or 2587 (STARTTLS). Use SMTP credentials, not IAM access keys.", spf: "include:amazonses.com" },
+};
+
+const RELAY_PRESET_ORDER: RelayPresetId[] = ["custom", "smtp2go", "brevo", "mailjet", "sendgrid", "ses"];
+
+// Mirrors the agent's checks so Save is disabled early; the agent stays authoritative.
+function relayFormError(host: string, port: string, username: string, password: string): string | null {
+  const h = host.trim();
+  if (!h) return "Host is required.";
+  if (/\s/.test(h) || /[[\]/]/.test(h)) return "Host must not contain spaces, brackets or slashes.";
+  if (!/^\d+$/.test(port.trim())) return "Port must be a whole number.";
+  const p = Number(port.trim());
+  if (p < 1 || p > 65535) return "Port must be between 1 and 65535.";
+  if (!username) return "Username is required.";
+  if (/\s/.test(username) || username.includes(":")) return "Username must not contain spaces or ':'.";
+  if (!password) return "Password is required.";
+  if (/\s/.test(password)) return "Password must not contain spaces.";
+  return null;
+}
+
 export default function Mail() {
   const { user } = useAuth();
   /**
@@ -374,7 +432,10 @@ export default function Mail() {
   // Mail services
   const [rspamd, setRspamd] = useState<{ installed: boolean; running: boolean } | null>(null);
   const [webmail, setWebmail] = useState<WebmailStatus | null>(null);
-  const [relay, setRelay] = useState<{ configured: boolean; relayhost: string } | null>(null);
+  const [relay, setRelay] = useState<RelayStatus | null>(null);
+  const [relayPreset, setRelayPreset] = useState<RelayPresetId>("custom");
+  const [relayScope, setRelayScope] = useState<RelayScope>("all");
+  const [savingRelay, setSavingRelay] = useState(false);
   const [relayHost, setRelayHost] = useState("");
   const [relayPort, setRelayPort] = useState("587");
   const [relayUser, setRelayUser] = useState("");
@@ -481,6 +542,64 @@ export default function Mail() {
     catch { setMailLogs(null); }
   };
 
+  const loadRelay = () => {
+    api.get<RelayStatus>("/mail/relay/status").then(setRelay).catch(() => {});
+  };
+
+  // The password is never pre-filled (the API does not return it) and is
+  // dropped from state whenever the form closes.
+  const closeRelayForm = () => {
+    setShowRelayForm(false);
+    setRelayPass("");
+  };
+
+  const openRelayForm = () => {
+    if (relay?.configured) {
+      setRelayHost(relay.host);
+      setRelayPort(relay.port != null ? String(relay.port) : "587");
+      setRelayUser(relay.username ?? "");
+      setRelayScope(relay.scope);
+      const match = RELAY_PRESET_ORDER.find((id) => id !== "custom" && RELAY_PRESETS[id].host === relay.host);
+      setRelayPreset(match ?? (relay.host.endsWith(".amazonaws.com") ? "ses" : "custom"));
+    } else {
+      setRelayHost(""); setRelayPort("587"); setRelayUser("");
+      setRelayScope("all");
+      setRelayPreset("custom");
+    }
+    setRelayPass("");
+    setShowRelayForm(true);
+  };
+
+  const applyRelayPreset = (id: RelayPresetId) => {
+    setRelayPreset(id);
+    if (id === "custom") return;
+    const p = RELAY_PRESETS[id];
+    setRelayHost(p.host);
+    setRelayPort(String(p.port));
+    if (p.username) setRelayUser(p.username);
+  };
+
+  const saveRelay = async () => {
+    if (relayFormError(relayHost, relayPort, relayUser, relayPass)) return;
+    setSavingRelay(true);
+    try {
+      await api.post("/mail/relay/configure", {
+        host: relayHost.trim(),
+        port: Number(relayPort.trim()),
+        username: relayUser,
+        password: relayPass,
+        scope: relayScope,
+      });
+      closeRelayForm();
+      loadRelay();
+      setMessage({ text: "SMTP relay configured", type: "success" });
+    } catch (e) {
+      setMessage({ text: e instanceof Error ? e.message : "Failed", type: "error" });
+    } finally {
+      setSavingRelay(false);
+    }
+  };
+
   const loadStorage = () => {
     api.get<{ accounts: StorageAccount[] }>("/mail/storage").then(d => {
       const map: Record<string, { bytes: number; mb: number }> = {};
@@ -534,7 +653,7 @@ export default function Mail() {
     loadStorage();
     api.get<{ installed: boolean; running: boolean }>("/mail/rspamd/status").then(setRspamd).catch(() => {});
     api.get<WebmailStatus>("/mail/webmail/status").then(setWebmail).catch(() => {});
-    api.get<{ configured: boolean; relayhost: string }>("/mail/relay/status").then(setRelay).catch(() => {});
+    loadRelay();
     api.get<{ configured: boolean; rate: string }>("/mail/rate-limit/status").then(setRateLimit).catch(() => {});
     api.get<TlsStatus>("/mail/tls/status").then(setTls).catch(() => {});
     loadBackups();
@@ -738,6 +857,13 @@ export default function Mail() {
           await api.delete(`/mail/domains/${domainId}/aliases/${aliasId}`);
           loadDomainData(domainId);
           setMessage({ text: "Alias deleted", type: "success" });
+          break;
+        }
+        case "remove_relay": {
+          await api.post("/mail/relay/remove", {});
+          closeRelayForm();
+          loadRelay();
+          setMessage({ text: "Relay removed", type: "success" });
           break;
         }
         case "remove_webmail": {
@@ -973,16 +1099,26 @@ export default function Mail() {
               <h3 className="text-xs font-medium text-dark-300 uppercase font-mono tracking-widest">SMTP Relay</h3>
               <div className={`w-2.5 h-2.5 rounded-full ${relay?.configured ? "bg-rust-500" : "bg-dark-500"}`} />
             </div>
-            <p className="text-sm text-dark-100 mb-3 truncate" title={relay?.relayhost || ""}>
+            <p className={`text-sm text-dark-100 truncate ${relay?.configured ? "mb-1" : "mb-3"}`} title={relay?.relayhost || ""}>
               {relay?.configured ? relay.relayhost : "Direct delivery"}
             </p>
+            {relay?.configured && (
+              <div className="mb-3 space-y-0.5">
+                <p className="text-xs text-dark-300">{RELAY_SCOPE_LABEL[relay.scope] ?? relay.scope}</p>
+                {relay.username && <p className="text-xs text-dark-400 truncate" title={relay.username}>User: <span className="font-mono">{relay.username}</span></p>}
+              </div>
+            )}
+            {relay?.legacy && (
+              <p className="text-xs text-warn-400 mb-3">Configured by an older version — save it again to migrate (credentials must be re-entered).</p>
+            )}
             {relay?.configured ? (
-              <button onClick={async () => {
-                try { await api.post("/mail/relay/remove", {}); setRelay({ configured: false, relayhost: "" }); setMessage({ text: "Relay removed", type: "success" }); }
-                catch (e) { setMessage({ text: e instanceof Error ? e.message : "Failed", type: "error" }); }
-              }} className="w-full px-3 py-1.5 bg-dark-700 text-dark-200 hover:bg-dark-600 border border-dark-600 rounded text-xs font-medium transition-colors">Remove Relay</button>
+              <div className="flex gap-2">
+                <button onClick={openRelayForm} className="flex-1 px-3 py-1.5 bg-rust-500 text-white rounded text-xs font-medium hover:bg-rust-600 transition-colors">Edit</button>
+                <button onClick={() => setPendingConfirm({ type: "remove_relay", label: `Remove the SMTP relay (${relay.relayhost})? Outbound mail will be delivered directly.` })}
+                  className="flex-1 px-3 py-1.5 bg-dark-700 text-dark-200 hover:bg-dark-600 border border-dark-600 rounded text-xs font-medium transition-colors">Remove Relay</button>
+              </div>
             ) : (
-              <button onClick={() => setShowRelayForm(!showRelayForm)} className="w-full px-3 py-1.5 bg-rust-500 text-white rounded text-xs font-medium hover:bg-rust-600 transition-colors">Configure</button>
+              <button onClick={() => (showRelayForm ? closeRelayForm() : openRelayForm())} className="w-full px-3 py-1.5 bg-rust-500 text-white rounded text-xs font-medium hover:bg-rust-600 transition-colors">Configure</button>
             )}
           </div>
 
@@ -1099,38 +1235,74 @@ export default function Mail() {
       {/* SMTP Relay Configuration Form */}
       {showRelayForm && (
         <div className="mb-6 bg-dark-800 border border-dark-500 p-5 space-y-4">
-          <h3 className="text-xs font-medium text-dark-300 uppercase font-mono tracking-widest">Configure SMTP Relay</h3>
-          <p className="text-xs text-dark-200">Route outbound mail through an external SMTP relay (SendGrid, SES, Mailgun, etc.).</p>
+          <h3 className="text-xs font-medium text-dark-300 uppercase font-mono tracking-widest">{relay?.configured ? "Edit SMTP Relay" : "Configure SMTP Relay"}</h3>
+          <p className="text-xs text-dark-200">Route outbound mail through an external SMTP relay (SMTP2GO, Brevo, Mailjet, SendGrid, Amazon SES, etc.).</p>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
+              <label className="block text-xs text-dark-200 mb-1">Provider</label>
+              <select value={relayPreset} onChange={(e) => applyRelayPreset(e.target.value as RelayPresetId)} className="w-full px-3 py-1.5 border border-dark-500 rounded-lg text-sm bg-transparent text-dark-100 focus:ring-2 focus:ring-accent-500 outline-none">
+                {RELAY_PRESET_ORDER.map((id) => (
+                  <option key={id} value={id}>{RELAY_PRESETS[id].label}</option>
+                ))}
+              </select>
+              {RELAY_PRESETS[relayPreset].hint && (
+                <p className="text-xs text-dark-400 mt-1">{RELAY_PRESETS[relayPreset].hint}</p>
+              )}
+            </div>
+            <div>
+              <label className="block text-xs text-dark-200 mb-1">Scope</label>
+              <div className="space-y-2">
+                {(["all", "microsoft"] as RelayScope[]).map((s) => (
+                  <label key={s} className="flex items-start gap-2 cursor-pointer">
+                    <input type="radio" name="relay-scope" value={s} checked={relayScope === s} onChange={() => setRelayScope(s)} className="mt-0.5" />
+                    <span>
+                      <span className="block text-sm text-dark-100">{RELAY_SCOPE_LABEL[s]}</span>
+                      <span className="block text-xs text-dark-400">
+                        {s === "all"
+                          ? "Every message to an external recipient goes through the relay."
+                          : "Only mail to Outlook.com consumer domains (hotmail.*, outlook.*, live.*, msn.com…) goes through the relay; everything else is delivered directly. Microsoft 365 business domains are not covered."}
+                      </span>
+                    </span>
+                  </label>
+                ))}
+              </div>
+            </div>
+            <div>
               <label className="block text-xs text-dark-200 mb-1">SMTP Host</label>
-              <input type="text" value={relayHost} onChange={(e) => setRelayHost(e.target.value)} placeholder="smtp.sendgrid.net" className="w-full px-3 py-1.5 border border-dark-500 rounded-lg text-sm focus:ring-2 focus:ring-accent-500 outline-none" />
+              <input type="text" value={relayHost} onChange={(e) => setRelayHost(e.target.value)} placeholder="mail.smtp2go.com" className="w-full px-3 py-1.5 border border-dark-500 rounded-lg text-sm focus:ring-2 focus:ring-accent-500 outline-none" />
             </div>
             <div>
               <label className="block text-xs text-dark-200 mb-1">Port</label>
-              <input type="text" value={relayPort} onChange={(e) => setRelayPort(e.target.value)} placeholder="587" className="w-full px-3 py-1.5 border border-dark-500 rounded-lg text-sm focus:ring-2 focus:ring-accent-500 outline-none" />
+              <input type="number" min={1} max={65535} step={1} value={relayPort} onChange={(e) => setRelayPort(e.target.value)} placeholder="587" className="w-full px-3 py-1.5 border border-dark-500 rounded-lg text-sm focus:ring-2 focus:ring-accent-500 outline-none" />
             </div>
             <div>
               <label className="block text-xs text-dark-200 mb-1">Username</label>
-              <input type="text" value={relayUser} onChange={(e) => setRelayUser(e.target.value)} placeholder="apikey" className="w-full px-3 py-1.5 border border-dark-500 rounded-lg text-sm focus:ring-2 focus:ring-accent-500 outline-none" />
+              <input type="text" autoComplete="off" value={relayUser} onChange={(e) => setRelayUser(e.target.value)} placeholder="SMTP username" className="w-full px-3 py-1.5 border border-dark-500 rounded-lg text-sm focus:ring-2 focus:ring-accent-500 outline-none" />
             </div>
             <div>
               <label className="block text-xs text-dark-200 mb-1">Password</label>
-              <input type="password" value={relayPass} onChange={(e) => setRelayPass(e.target.value)} placeholder="API key or password" className="w-full px-3 py-1.5 border border-dark-500 rounded-lg text-sm focus:ring-2 focus:ring-accent-500 outline-none" />
+              <input type="password" autoComplete="new-password" required value={relayPass} onChange={(e) => setRelayPass(e.target.value)} placeholder={relay?.configured ? "Re-enter the password or API key" : "API key or password"} className="w-full px-3 py-1.5 border border-dark-500 rounded-lg text-sm focus:ring-2 focus:ring-accent-500 outline-none" />
             </div>
           </div>
-          <div className="flex justify-end gap-2">
-            <button onClick={() => setShowRelayForm(false)} className="px-4 py-1.5 text-dark-300 border border-dark-600 rounded-lg text-sm font-medium hover:text-dark-100 hover:border-dark-400">Cancel</button>
-            <button onClick={async () => {
-              try {
-                await api.post("/mail/relay/configure", { host: relayHost, port: parseInt(relayPort), username: relayUser, password: relayPass });
-                setRelay({ configured: true, relayhost: `[${relayHost}]:${relayPort}` });
-                setShowRelayForm(false);
-                setRelayHost(""); setRelayPort("587"); setRelayUser(""); setRelayPass("");
-                setMessage({ text: "SMTP relay configured", type: "success" });
-              } catch (e) { setMessage({ text: e instanceof Error ? e.message : "Failed", type: "error" }); }
-            }} disabled={!relayHost || !relayUser || !relayPass} className="px-4 py-1.5 bg-rust-500 text-white rounded-lg text-sm font-medium hover:bg-rust-600 disabled:opacity-50">Save Relay</button>
+          <div className="px-4 py-3 rounded-lg text-xs border bg-warn-500/10 text-warn-400 border-warn-500/20">
+            Your provider must have each sender domain verified on its side. Each domain's SPF record must include the provider
+            ({RELAY_PRESETS[relayPreset].spf
+              ? <>{RELAY_PRESETS[relayPreset].label}: <span className="font-mono">{RELAY_PRESETS[relayPreset].spf}</span></>
+              : "the include your provider documents"})
+            {" "}and you must publish the provider's DKIM and return-path CNAME records. The panel's DNS tab does not add these for you.
           </div>
+          {(() => {
+            const formError = relayFormError(relayHost, relayPort, relayUser, relayPass);
+            return (
+              <div className="flex items-center justify-end gap-2">
+                {formError && <p className="text-xs text-dark-400 mr-auto">{formError}</p>}
+                <button onClick={closeRelayForm} className="px-4 py-1.5 text-dark-300 border border-dark-600 rounded-lg text-sm font-medium hover:text-dark-100 hover:border-dark-400">Cancel</button>
+                <button onClick={saveRelay} disabled={!!formError || savingRelay} className="px-4 py-1.5 bg-rust-500 text-white rounded-lg text-sm font-medium hover:bg-rust-600 disabled:opacity-50">
+                  {savingRelay ? "Saving..." : "Save Relay"}
+                </button>
+              </div>
+            );
+          })()}
         </div>
       )}
 
@@ -1809,7 +1981,11 @@ export default function Mail() {
                       <p className={`text-xs ${sendIpMessage.error ? "text-danger-400" : "text-rust-400"}`}>{sendIpMessage.text}</p>
                     )}
                     {relay?.configured && (
-                      <p className="text-xs text-warn-400">An SMTP relay is configured ({relay.relayhost}): outgoing mail goes through the relay, so recipients see the relay's IP, not the one chosen here.</p>
+                      <p className="text-xs text-warn-400">
+                        {relay.scope === "microsoft"
+                          ? `An SMTP relay (${relay.relayhost}) handles mail to Microsoft consumer domains (Outlook.com, Hotmail, Live, MSN): those recipients see the relay's IP; other mail leaves from the IP chosen here.`
+                          : `An SMTP relay is configured (${relay.relayhost}) for all outbound mail: recipients see the relay's IP, not the one chosen here.`}
+                      </p>
                     )}
                     <div className="text-xs text-dark-400 space-y-1">
                       <p>The SPF record (<span className="font-mono">ip4:</span>) follows the sending IP; check the DNS Records tab after a change. The HELO name is the IP's PTR.</p>
