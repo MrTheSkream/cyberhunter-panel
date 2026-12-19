@@ -26,7 +26,7 @@ pub const MASTER_BEGIN: &str = "# BEGIN DockPanel IP transports (generated, do n
 pub const MASTER_END: &str = "# END DockPanel IP transports";
 /// The main.cf markers must not contain `# DockPanel rate limit` (the
 /// rate-limit route drops every line containing that) nor
-/// `# DockPanel relay` (the relay routes do the same).
+/// `# DockPanel relay` (the legacy relay marker, stripped on migration).
 pub const MAIN_BEGIN: &str = "# BEGIN DockPanel IP transport limits (generated, do not edit)";
 pub const MAIN_END: &str = "# END DockPanel IP transport limits";
 
@@ -260,8 +260,15 @@ pub fn main_cf_with_limits(main_cf: &str, master_cf: &str) -> String {
 }
 
 /// Same, with an explicit HELO record (`None` drops it) - what the sync uses.
+///
+/// The SMTP relay's `dp-relay` transport (see `mail_relay`) gets the same
+/// copy when master.cf declares it: like the `dp-ip-*` ones, its qmgr limits
+/// otherwise default to `$default_*`, not to the global `smtp_*` values.
 pub fn main_cf_with_block(main_cf: &str, master_cf: &str, helo_record: Option<&str>) -> String {
-    let names = transports_in_block(master_cf);
+    let mut names = transports_in_block(master_cf);
+    if crate::services::mail_relay::transport_declared(master_cf) {
+        names.push(crate::services::mail_relay::TRANSPORT.to_string());
+    }
     let block = render_main_block(&names, main_cf, helo_record);
     replace_block(main_cf, MAIN_BEGIN, MAIN_END, &block)
 }
