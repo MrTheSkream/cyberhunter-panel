@@ -169,12 +169,14 @@ pub fn validate_host(host: &str) -> Result<(), String> {
     }
 }
 
-/// Port 1-65535 (the type already caps it at 65535).
+/// Port 1-65535 (the type already caps it at 65535). 465 is refused: it
+/// is implicit TLS (`smtp_tls_wrappermode`), while `dp-relay` speaks
+/// STARTTLS - every provider offered here also listens on 587 or 2525.
 pub fn validate_port(port: u16) -> Result<(), String> {
-    if port == 0 {
-        Err("Relay port must be between 1 and 65535".into())
-    } else {
-        Ok(())
+    match port {
+        0 => Err("Relay port must be between 1 and 65535".into()),
+        465 => Err("Port 465 (implicit TLS) is not supported: use the provider's STARTTLS port (587 or 2525)".into()),
+        _ => Ok(()),
     }
 }
 
@@ -482,6 +484,8 @@ sender_dependent_default_transport_maps = hash:/etc/postfix/sender_transport\n";
             assert!(validate_host(bad).is_err(), "{bad:?}");
         }
         assert!(validate_port(0).is_err());
+        assert!(validate_port(465).is_err());
+        assert!(validate_port(587).is_ok() && validate_port(2525).is_ok());
         assert!(validate_port(1).is_ok() && validate_port(65535).is_ok());
         assert!(validate_credential("username", "apikey", false).is_ok());
         assert!(validate_credential("password", "a:b@c!", true).is_ok());

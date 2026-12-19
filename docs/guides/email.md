@@ -175,20 +175,28 @@ Use [mail-tester.com](https://www.mail-tester.com) to check your overall email d
 
 ## SMTP Relay
 
-If your provider blocks port 25 (most cloud providers do), configure an SMTP relay to send email through a third-party service.
+Send outbound mail through a third-party SMTP service when your provider blocks port 25, or when one
+of your IPs is on a recipient's block list (for example Microsoft `S3150`).
 
-Supported relay providers: SendGrid, Mailgun, Amazon SES, Brevo, or any SMTP server.
+1. Go to **Mail** > **Settings** > **SMTP Relay** > **Configure**
+2. Pick a **provider** (SMTP2GO, Brevo, Mailjet, SendGrid, Amazon SES) or **Custom**: host and port
+   are filled in (SMTP2GO: `mail.smtp2go.com`, port `2525`; 587, 8025 and 25 also work)
+3. Pick the **scope**:
+   - **All outbound mail**: every message to an external recipient goes through the relay, including
+     domains that have their own sending IP;
+   - **Microsoft recipients only**: only mail to Outlook.com consumer domains (`hotmail.*`,
+     `outlook.*`, `live.*`, `msn.com`…) goes through the relay; everything else is delivered
+     directly. Microsoft 365 business domains are **not** covered by this mode.
+4. Enter the SMTP username and password (or API key) and save
 
-1. Go to **Mail** > **Settings**
-2. Enable **SMTP Relay**
-3. Enter relay credentials:
-   - **SMTP host**: `smtp.sendgrid.net`
-   - **Port**: `587`
-   - **Username**: `apikey`
-   - **Password**: Your SendGrid API key
-4. Save
+On the provider side, verify each sender domain, and publish the provider's records in each
+domain's DNS: its SPF include (SMTP2GO: `include:spf.smtp2go.com`, added to the existing
+`v=spf1 … ` record) and its DKIM / return-path CNAMEs. The panel does not add them for you.
 
-CyberHunter - Panel configures Postfix to route all outbound email through the relay. Incoming email still arrives directly to your server (port 25 inbound is not blocked by providers, only outbound).
+Postfix uses a dedicated `dp-relay` transport (SASL and mandatory TLS apply to the relay only; your
+other TLS settings are untouched). Credentials are stored root-only in
+`/etc/postfix/dockpanel-relay/`. Port 465 (implicit TLS) is not supported: use the STARTTLS port.
+Incoming mail still arrives directly at your server.
 
 ## Webmail (Roundcube)
 

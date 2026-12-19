@@ -2791,14 +2791,23 @@ async fn relay_param_changes(
     relay: Option<&crate::services::mail_relay::Relay>,
 ) -> Result<Vec<crate::services::mail_relay::ParamChange>, String> {
     use crate::services::{mail_relay as mr, mail_transports as mt};
-    let main = tokio::fs::read_to_string(POSTFIX_MAIN_CF).await.map_err(|e| format!("cannot read main.cf: {e}"))?;
     let sender_map = Path::new(mt::SENDER_TRANSPORT_MAP).exists().then_some(mt::SENDER_TRANSPORT_MAP);
-    Ok(mr::param_changes(
-        relay,
-        mt::main_cf_value(&main, "transport_maps").as_deref(),
-        mt::main_cf_value(&main, "sender_dependent_default_transport_maps").as_deref(),
-        sender_map,
-    ))
+    let transport_maps = postconf_value("transport_maps").await?;
+    let sender_dependent = postconf_value("sender_dependent_default_transport_maps").await?;
+    Ok(mr::param_changes(relay, transport_maps.as_deref(), sender_dependent.as_deref(), sender_map))
+}
+
+/// A parameter's value as Postfix reads it (`postconf -h`), so a value an
+/// admin continued over several lines is read whole before it is rewritten.
+/// `None` when empty (both parameters default to empty).
+async fn postconf_value(name: &str) -> Result<Option<String>, String> {
+    let out = safe_command("postconf").args(["-h", name]).output().await
+        .map_err(|e| format!("postconf could not run: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("postconf -h {name} failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    Ok((!v.is_empty()).then_some(v))
 }
 
 /// After the legacy block is stripped: it replaced the admin's

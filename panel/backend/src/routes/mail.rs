@@ -2047,6 +2047,24 @@ pub async fn webmail_remove(
 
 // ── SMTP Relay ──────────────────────────────────────────────────────────
 
+/// A failed relay change is the administrator's to act on: the agent says
+/// which step Postfix refused (`postmap`, `postconf`, `postfix check`,
+/// reload, the SASL package) and that the previous configuration was
+/// restored. Those 5xx are relayed with their sentence rather than replaced
+/// by an incident reference, like the FTP install errors. The agent never
+/// puts the relay password in an error.
+fn relay_agent_error(e: crate::services::agent::AgentError) -> ApiError {
+    use crate::services::agent::AgentError;
+    match e {
+        AgentError::Status(code, ref body) if code >= 500 => {
+            let msg: String = crate::error::agent_message(body).chars().take(1000).collect();
+            tracing::warn!(agent_status = code, "SMTP relay change failed");
+            err(StatusCode::BAD_GATEWAY, &format!("SMTP relay: {msg}"))
+        }
+        e => agent_error("SMTP relay", e),
+    }
+}
+
 /// POST /api/mail/relay/configure
 pub async fn relay_configure(
     State(state): State<AppState>,
@@ -2056,7 +2074,7 @@ pub async fn relay_configure(
     Json(body): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     agent.post("/mail/relay/configure", Some(body)).await
-        .map_err(|e| agent_error("SMTP relay", e))?;
+        .map_err(relay_agent_error)?;
     let ip = crate::routes::client_ip(&headers);
     activity::log_activity(&state.db, claims.sub, &claims.email, "mail.relay_configure", None, None, None, ip.as_deref(), claims.key_id).await;
     crate::services::security_hardening::audit_log(
@@ -2083,7 +2101,7 @@ pub async fn relay_remove(
     ServerScope(_server_id, agent): ServerScope,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     agent.post("/mail/relay/remove", None).await
-        .map_err(|e| agent_error("SMTP relay", e))?;
+        .map_err(relay_agent_error)?;
     activity::log_activity(&state.db, claims.sub, &claims.email, "mail.relay_remove", None, None, None, None, claims.key_id).await;
     Ok(Json(serde_json::json!({ "ok": true })))
 }

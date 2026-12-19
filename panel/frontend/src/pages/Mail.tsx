@@ -351,6 +351,7 @@ function relayFormError(host: string, port: string, username: string, password: 
   if (!/^\d+$/.test(port.trim())) return "Port must be a whole number.";
   const p = Number(port.trim());
   if (p < 1 || p > 65535) return "Port must be between 1 and 65535.";
+  if (p === 465) return "Port 465 (implicit TLS) is not supported: use 587 or 2525 (STARTTLS).";
   if (!username) return "Username is required.";
   if (/\s/.test(username) || username.includes(":")) return "Username must not contain spaces or ':'.";
   if (!password) return "Password is required.";
@@ -653,7 +654,7 @@ export default function Mail() {
     loadStorage();
     api.get<{ installed: boolean; running: boolean }>("/mail/rspamd/status").then(setRspamd).catch(() => {});
     api.get<WebmailStatus>("/mail/webmail/status").then(setWebmail).catch(() => {});
-    loadRelay();
+    api.get<RelayStatus>("/mail/relay/status").then(setRelay).catch(() => {});
     api.get<{ configured: boolean; rate: string }>("/mail/rate-limit/status").then(setRateLimit).catch(() => {});
     api.get<TlsStatus>("/mail/tls/status").then(setTls).catch(() => {});
     loadBackups();

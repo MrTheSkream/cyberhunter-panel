@@ -257,7 +257,8 @@ fi
 # one must not be allowed to join them. Count the discarding form so a future
 # edit that relaxes this arm's subject is visible.
 # FIVE legacy call sites discard their status - install x2 (the two virtual
-# maps), sync x2 (the same pair), and the relay's sasl_passwd. The sender-login
+# maps), sync x2 (the same pair), and the per-IP snapshot restore (the relay's
+# sasl_passwd postmap is checked since the scoped relay). The sender-login
 # map must never join them, so pin the number rather than the absence: a sixth
 # discarding call is either this map losing its check or a new map arriving
 # without one, and both deserve a red.
